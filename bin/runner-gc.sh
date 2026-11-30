@@ -153,7 +153,8 @@ for dir in "${DIRS[@]}"; do
       sel+=("$f")
     done
     if [ "${#sel[@]}" -gt 0 ]; then
-      bytes=$(find "${sel[@]}" -maxdepth 0 -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')
+      bytes=$(find "${sel[@]}" -maxdepth 0 -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}' || true)
+      bytes=${bytes:-0}
       if [ "$APPLY" -eq 1 ]; then
         find "${sel[@]}" -maxdepth 0 -type f -delete 2>/dev/null || true
         log "  verwijderd: ${#sel[@]} _diag-logs ouder dan ${DIAG_DAYS} dagen ($(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B"))"
@@ -190,12 +191,12 @@ done
 if command -v docker >/dev/null 2>&1; then
   # Let op: elke substitutie hier krijgt `|| true`. Een docker-daemon die even
   # niet antwoordt mag de opruiming niet laten afbreken (set -euo pipefail).
-  dangling=$(docker images -q --filter dangling=true 2>/dev/null | wc -l || true)
+  dangling=$(docker images -q --filter dangling=true --filter until=24h 2>/dev/null | wc -l || true)
   dangling=${dangling:-0}
   if [ "$dangling" -gt 0 ] 2>/dev/null; then
     if [ "$APPLY" -eq 1 ]; then
       freed=$(docker image prune -f --filter until=24h 2>/dev/null | tail -1 || true)
-      log "docker: dangling images ouder dan 24h opgeruimd (${dangling} kandidaten) — ${freed:-ok}"
+      log "docker: ${dangling} dangling image(s) ouder dan 24h opgeruimd — ${freed:-ok}"
     else
       log "docker: zou ${dangling} dangling image(s) ouder dan 24h opruimen"
     fi
