@@ -30,6 +30,14 @@ architectuur.
 5. **Geen destructieve acties zonder verificatie.** Stoppen/de-registreren/
    verwijderen van runners, services of scratch-mappen mag pas NADAT is
    bevestigd dat de vervangende pool online en werkend is. Zie "Migratie" onder.
+   **Uitzondering — routinematige schijfopruiming:** `bin/runner-gc.sh` mag
+   onbeheerd draaien (systemd user-timer via `deploy/install-gc-timer.sh`), maar
+   alleen omdat het per runner een **busy-poort** heeft (bezet/onbekend/API-fout
+   => overslaan) en per klasse een leeftijdsdrempel. Het verwijdert nooit de
+   draaiende runner-versie (die is het doel van de `bin`/`externals`-symlinks),
+   nooit `.runner`/`.credentials*`/`svc.sh`/`.path`, en nooit getagde
+   docker-images. Een nieuwe klasse toevoegen: eerst droog draaien en de output
+   reviewen.
 6. **Generieke workflows taal-specifiek, geen wildgroei per project.** CI-kern
    en SAST horen in de centrale reusable workflows (`.github/workflows/*.yml`:
    `python-ci`, `frontend-ci`, `go-ci`, `rust-ci`, `c-cpp-ci`, `csharp-ci`,

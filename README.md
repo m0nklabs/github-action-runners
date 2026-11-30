@@ -427,6 +427,44 @@ Bij GitHub (via `gh CLI`):
 gh api /orgs/m0nklabs/actions/runners --jq '.runners[] | "\(.name) \(.status) \(.version) [\([.labels[].name]|join(","))]"'
 ```
 
+
+## Periodieke opruiming (`bin/runner-gc.sh`)
+
+Runners groeien: na elke self-update blijft de **vorige runner-versie** staan
+(±683 MB per runner), `_work/_update` houdt de staging van een update bij, en
+`_diag` loopt vol worker-logs. Zonder opruimen loopt dat op tot tientallen GB.
+
+```bash
+bin/runner-gc.sh                 # dry run: laat zien wat weg zou kunnen
+bin/runner-gc.sh --apply         # echt opruimen
+bin/runner-gc.sh --apply --tools # óók de tool-cache (kost re-download)
+```
+
+**Wat het opruimt, en waarom dat veilig is:**
+
+| Klasse | Wat | Veilig omdat |
+|---|---|---|
+| oude runner-versies (`bin.*`, `externals.*`) | alles behalve de draaiende versie | `bin`/`externals` zijn symlinks naar de draaiende versie; al het andere is per definitie ongerefereerd. Leeftijdsdrempel 1 dag, zodat een net gestagede update niet sneuvelt. |
+| `_work/_update` | staging van een eerdere update | ouder dan 1 dag |
+| `_diag/*.log` | worker-logs | ouder dan 3 dagen; het nieuwste logbestand blijft altijd staan |
+| `_work/<repo>` | checkouts die een crash/cancel liet liggen | ouder dan 6 uur |
+| docker | dangling images + build-cache > 24 u | getagde images blijven staan, ook ongebruikte |
+
+**Harde poort:** per runner wordt eerst de GitHub-API gevraagd (`busy`). Is de
+runner bezet, onbekend of faalt de API, dan wordt hij **volledig overgeslagen**.
+Samen met de leeftijdsdrempels kan een net gestartte job dus nooit geraakt
+worden, ook niet als busy-check en verwijdering elkaar op de hiel zitten.
+
+**Periodiek:** `deploy/install-gc-timer.sh` installeert een systemd **user**-timer
+(geen root nodig: de mappen zijn van `flip`), elke nacht rond 04:17 met een
+kwartier spreiding, `Persistent=false`. Terugdraaien: hetzelfde script met
+`--uninstall`.
+
+```bash
+./deploy/install-gc-timer.sh
+systemctl --user list-timers runner-gc.timer
+./deploy/install-gc-timer.sh --uninstall
+```
 ---
 
 ## Runner-update (naar een nieuwere actions/runner-versie)
