@@ -17,7 +17,8 @@
 #      versie; al het andere is per definitie ongebruikt.
 #   4. Vaste bestanden (.runner, .credentials*, .path, svc.sh, runsvc.sh, .service)
 #      worden nooit aangeraakt; alleen de hieronder genoemde paden.
-#   5. Docker: uitsluitend DANGLING images en build-cache ouder dan een dag.
+#   5. Docker: uitsluitend DANGLING images en build-cache, beide ouder dan een
+#      dag (--filter until=24h).
 #      Getagde images blijven staan, ook als ze niet door een container gebruikt
 #      worden — een andere agent kan ze nodig hebben.
 #
@@ -142,7 +143,7 @@ for dir in "${DIRS[@]}"; do
   # 3. Diagnostiek-logs: ouder dan N dagen, en nooit het nieuwste bestand.
   #    Gebatcht: één find, geen du per bestand (scheelt ~25 s per runner).
   if [ -d "$dir/_diag" ]; then
-    newest=$(find "$dir/_diag" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+    newest=$(find "$dir/_diag" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2- || true)
     mapfile -t old_logs < <(find "$dir/_diag" -maxdepth 1 -type f -mtime +"$DIAG_DAYS" 2>/dev/null)
     # het nieuwste bestand valt nooit binnen het bereik
     sel=()
@@ -187,13 +188,16 @@ done
 
 # 6. Docker: alleen dangling images en oude build-cache. Nooit getagde images.
 if command -v docker >/dev/null 2>&1; then
-  dangling=$(docker images -q --filter dangling=true 2>/dev/null | wc -l)
-  if [ "${dangling:-0}" -gt 0 ]; then
+  # Let op: elke substitutie hier krijgt `|| true`. Een docker-daemon die even
+  # niet antwoordt mag de opruiming niet laten afbreken (set -euo pipefail).
+  dangling=$(docker images -q --filter dangling=true 2>/dev/null | wc -l || true)
+  dangling=${dangling:-0}
+  if [ "$dangling" -gt 0 ] 2>/dev/null; then
     if [ "$APPLY" -eq 1 ]; then
-      freed=$(docker image prune -f 2>/dev/null | tail -1)
-      log "docker: dangling images opgeruimd (${dangling} stuks) — ${freed:-ok}"
+      freed=$(docker image prune -f --filter until=24h 2>/dev/null | tail -1 || true)
+      log "docker: dangling images ouder dan 24h opgeruimd (${dangling} kandidaten) — ${freed:-ok}"
     else
-      log "docker: zou ${dangling} dangling image(s) opruimen"
+      log "docker: zou ${dangling} dangling image(s) ouder dan 24h opruimen"
     fi
   fi
   if [ "$APPLY" -eq 1 ]; then

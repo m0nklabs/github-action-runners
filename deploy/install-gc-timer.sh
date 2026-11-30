@@ -22,7 +22,10 @@ if [[ "${1:-}" == "--uninstall" ]]; then
 fi
 
 mkdir -p "${UNIT_DIR}"
-install -m 0644 "${BASE_DIR}/deploy/runner-gc.service" "${UNIT_DIR}/runner-gc.service"
+# De unit wordt gegenereerd met het werkelijke BASE_DIR: een vaste ExecStart
+# zou bij installatie vanuit een andere checkout naar een ander script wijzen.
+sed "s|^ExecStart=.*|ExecStart=${BASE_DIR}/bin/runner-gc.sh --apply|" \
+  "${BASE_DIR}/deploy/runner-gc.service" > "${UNIT_DIR}/runner-gc.service"
 install -m 0644 "${BASE_DIR}/deploy/runner-gc.timer"   "${UNIT_DIR}/runner-gc.timer"
 
 # Het script moet uitvoerbaar zijn; de unit verwijst naar het vaste pad.
