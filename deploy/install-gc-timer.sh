@@ -20,13 +20,19 @@ set -euo pipefail
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIT_DIR="${HOME}/.config/systemd/user"
 
+# Print the header comment block only: stop at the first non-comment line, so
+# --help can never leak executable code when the header grows or shrinks.
+usage() {
+  awk 'NR > 1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else { exit } }' "${BASH_SOURCE[0]}"
+}
+
 UNINSTALL=0
 INSTALL_TOOLS=1
 for arg in "$@"; do
   case "$arg" in
     --uninstall) UNINSTALL=1 ;;
     --no-tools) INSTALL_TOOLS=0 ;;
-    --help|-h) sed -n '2,21p' "$0"; exit 0 ;;
+    --help|-h) usage; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
