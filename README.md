@@ -463,9 +463,34 @@ kwartier spreiding, `Persistent=false`. Terugdraaien: hetzelfde script met
 
 ```bash
 ./deploy/install-gc-timer.sh
-systemctl --user list-timers runner-gc.timer
+systemctl --user list-timers 'runner-gc*.timer'
 ./deploy/install-gc-timer.sh --uninstall
 ```
+
+### Monthly tool-cache pruning (`--tools`)
+
+The nightly pass deliberately leaves `_work/_tool` alone: that is the warm tool
+cache (`setup-*` toolchains). Removing it cannot break a job, but the next job
+that needs an entry downloads it again.
+
+`deploy/install-gc-timer.sh` therefore also installs `runner-gc-tools.timer`
+(monthly, `OnCalendar=monthly`, `RandomizedDelaySec=1h`, `Persistent=false`).
+It runs the same script with `--tools`, so only entries older than `TOOL_DAYS`
+(14) are removed and the same per-runner busy gate applies. `--no-tools`
+installs the nightly timer only; `--uninstall` removes both timers.
+
+Measured on 2026-11-30: **3.8–3.9 GB per org runner (~15.4 GB total)**, but every
+entry was fresh that day (`CodeQL/2.27.6`, `Python/3.12.16`, `Python/3.14.10`,
+all mtime 2026-11-30), so a 14-day prune reclaimed **0 B** at that moment. That
+is the point: the cache is live working data, not accumulating garbage. The
+timer is preventive — it removes a superseded toolchain version once it has been
+unused for 14 days, instead of letting old versions pile up forever.
+
+Trade-off, stated plainly: after a prune the first job that needs a pruned
+toolchain is slower (re-download); the disk wins whatever was stale. The 14-day
+threshold keeps anything recently used out of scope, and the busy gate keeps
+running jobs out of scope entirely.
+
 ---
 
 ## Runner-update (naar een nieuwere actions/runner-versie)

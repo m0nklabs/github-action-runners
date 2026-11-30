@@ -1,0 +1,17 @@
+[Unit]
+Description=Maandelijkse pruning van de tool-cache van de self-hosted GitHub Actions runners
+Documentation=https://github.com/m0nklabs/github-action-runners
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Same script as the nightly pass, one extra flag. Only the tool cache is added.
+# Measured 2026-11-30: 3.8-3.9 GB per org runner (~15.4 GB total), all entries
+# fresh on that date, so this prevents accumulation rather than reclaiming live
+# cache. Removing an entry cannot break a job, but the next job that needs it
+# downloads it again.
+ExecStart=/home/flip/github-action-runners/bin/runner-gc.sh --apply --tools
+Nice=10
+IOSchedulingClass=idle
+# Deleting ~15 GB of cache takes longer than the nightly pass.
+TimeoutStartSec=30min
