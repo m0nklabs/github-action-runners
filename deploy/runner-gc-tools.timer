@@ -1,0 +1,15 @@
+[Unit]
+Description=Maandelijkse pruning van de tool-cache (_work/_tool) van de runners
+
+[Timer]
+# monthly = first day of the month at 00:00, spread over an hour so it does not
+# pile onto the nightly pass (04:17). Persistent=false: a missed run is not
+# caught up — cache pruning is never urgent, and a stale timer must not fire
+# during working hours.
+OnCalendar=monthly
+RandomizedDelaySec=1h
+Persistent=false
+Unit=runner-gc-tools.service
+
+[Install]
+WantedBy=timers.target
