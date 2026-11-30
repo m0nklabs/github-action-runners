@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+#
+# runner-gc.sh — periodieke, conservatieve opruiming van de self-hosted runners.
+#
+# Doel: ruimte terugwinnen die zich opstapelt zonder ooit lopend werk te raken.
+# Standaard is dit een DRY RUN: er wordt alleen gerapporteerd. Met --apply wordt
+# er daadwerkelijk verwijderd.
+#
+# VEILIGHEIDSMODEL (in deze volgorde):
+#   1. Per runner wordt de GitHub-API gevraagd of hij BUSY is. Busy, onbekend of
+#      API-fout => die runner wordt volledig overgeslagen (fail-safe).
+#   2. Elke klasse heeft een leeftijdsdrempel. Iets dat net is aangemaakt (een
+#      net gestartte job, een net gestagede update) valt daarom nooit binnen het
+#      bereik, ook al klopt de busy-check op dat moment niet meer.
+#   3. Oude runner-versies worden alleen verwijderd als ze niet het doel van de
+#      `bin`/`externals`-symlinks zijn. Die symlinks wijzen naar de draaiende
+#      versie; al het andere is per definitie ongebruikt.
+#   4. Vaste bestanden (.runner, .credentials*, .path, svc.sh, runsvc.sh, .service)
+#      worden nooit aangeraakt; alleen de hieronder genoemde paden.
+#   5. Docker: uitsluitend DANGLING images en build-cache ouder dan een dag.
+#      Getagde images blijven staan, ook als ze niet door een container gebruikt
+#      worden — een andere agent kan ze nodig hebben.
+#
+# Gebruik:
+#   bin/runner-gc.sh                # dry run, rapporteert wat weg zou kunnen
+#   bin/runner-gc.sh --apply        # echt opruimen
+#   bin/runner-gc.sh --apply --tools  # ook de tool-cache (kost re-download)
+#
+set -euo pipefail
+
+APPLY=0
+TOOLS=0
+DIAG_DAYS=${DIAG_DAYS:-3}
+UPDATE_DAYS=${UPDATE_DAYS:-1}
+REPO_HOURS=${REPO_HOURS:-6}
+OLDVER_DAYS=${OLDVER_DAYS:-1}
+TOOL_DAYS=${TOOL_DAYS:-14}
+
+for arg in "$@"; do
+  case "$arg" in
+    --apply) APPLY=1 ;;
+    --tools) TOOLS=1 ;;
+    --help|-h) sed -n '2,30p' "$0"; exit 0 ;;
+    *) echo "onbekende optie: $arg" >&2; exit 2 ;;
+  esac
+done
+
+ORG="m0nklabs"
+PERSONAL="m0nk111"
+DIRS=(
+  /home/flip/github-action-runners/actions-runner-1
+  /home/flip/github-action-runners/actions-runner-2
+  /home/flip/github-action-runners/actions-runner-3
+  /home/flip/github-action-runners/actions-runner-4
+)
+for d in /home/flip/github-action-runners-m0nk111/run-*; do
+  [ -d "$d" ] && DIRS+=("$d")
+done
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+
+# Ruimt een pad op (of meet het in dry run) en print de opbrengst in bytes.
+reclaim() {  # reclaim <pad> <reden>
+  local path=$1 why=$2
+  [ -e "$path" ] || return 0
+  local bytes
+  bytes=$(du -sb "$path" 2>/dev/null | cut -f1 || echo 0)
+  if [ "$APPLY" -eq 1 ]; then
+    if rm -rf --one-file-system -- "$path" 2>/dev/null; then
+      log "  verwijderd: $path ($(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B")) — $why"
+      echo "$bytes" >> "$TOTAL_FILE"
+    else
+      log "  OVERGESLAGEN (rm faalde): $path — $why"
+    fi
+  else
+    log "  zou verwijderen: $path ($(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B")) — $why"
+    echo "$bytes" >> "$TOTAL_FILE"
+  fi
+}
+
+TOTAL_FILE=$(mktemp)
+trap 'rm -f "$TOTAL_FILE"' EXIT
+
+# Busy-status per runner uit de GitHub-API. Geeft "true"/"false"/"unknown".
+busy_state() {  # busy_state <runner-dir-basename>
+  local base=$1 out
+  case "$base" in
+    actions-runner-*)
+      # De map heet actions-runner-N, de runner in de API m0nklabs-runner-N.
+      local rname="m0nklabs-runner-${base#actions-runner-}"
+      out=$(gh api "orgs/${ORG}/actions/runners" --paginate -q \
+        ".runners[] | select(.name == \"${rname}\") | .busy" 2>/dev/null | head -1) || out=""
+      ;;
+    run-*)
+      local repo=${base#run-}
+      out=$(gh api "repos/${PERSONAL}/${repo}/actions/runners" --paginate -q \
+        ".runners[] | select(.name == \"${PERSONAL}-${repo}-runner\") | .busy" 2>/dev/null | head -1) || out=""
+      ;;
+    *) out="" ;;
+  esac
+  case "$out" in
+    true) echo true ;;
+    false) echo false ;;
+    *) echo unknown ;;
+  esac
+}
+
+log "runner-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), tools=$TOOLS)"
+
+for dir in "${DIRS[@]}"; do
+  [ -d "$dir" ] || continue
+  base=$(basename "$dir")
+  busy=$(busy_state "$base")
+  if [ "$busy" != "false" ]; then
+    log "$base: OVERGESLAGEN (busy=$busy) — runner kan werk hebben"
+    continue
+  fi
+  log "$base: idle, controleren"
+
+  # 1. Oude runner-versies. De draaiende versie is het doel van de symlinks.
+  cur_bin=$(readlink -f "$dir/bin" 2>/dev/null || true)
+  cur_ext=$(readlink -f "$dir/externals" 2>/dev/null || true)
+  if [ -n "$cur_bin" ] && [ -n "$cur_ext" ]; then
+    for v in "$dir"/bin.* "$dir"/externals.*; do
+      [ -d "$v" ] || continue
+      case "$(readlink -f "$v")" in
+        "$cur_bin"|"$cur_ext") continue ;;   # de draaiende versie
+      esac
+      # Een net gestagede update heeft een verse mtime; die respecteren we.
+      if [ -n "$(find "$v" -maxdepth 0 -mtime +"$OLDVER_DAYS" 2>/dev/null)" ]; then
+        reclaim "$v" "oude runner-versie"
+      fi
+    done
+  fi
+
+  # 2. Update-staging. Na een geslaagde update blijft dit als rommel staan.
+  if [ -d "$dir/_work/_update" ] && \
+     [ -n "$(find "$dir/_work/_update" -maxdepth 0 -mtime +"$UPDATE_DAYS" 2>/dev/null)" ]; then
+    reclaim "$dir/_work/_update" "update-staging van een eerdere run"
+  fi
+
+  # 3. Diagnostiek-logs: ouder dan N dagen, en nooit het nieuwste bestand.
+  #    Gebatcht: één find, geen du per bestand (scheelt ~25 s per runner).
+  if [ -d "$dir/_diag" ]; then
+    newest=$(find "$dir/_diag" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+    mapfile -t old_logs < <(find "$dir/_diag" -maxdepth 1 -type f -mtime +"$DIAG_DAYS" 2>/dev/null)
+    # het nieuwste bestand valt nooit binnen het bereik
+    sel=()
+    for f in "${old_logs[@]}"; do
+      [ -n "$f" ] || continue
+      [ "$f" = "$newest" ] && continue
+      sel+=("$f")
+    done
+    if [ "${#sel[@]}" -gt 0 ]; then
+      bytes=$(find "${sel[@]}" -maxdepth 0 -printf '%s\n' 2>/dev/null | awk '{s+=$1} END {print s+0}')
+      if [ "$APPLY" -eq 1 ]; then
+        find "${sel[@]}" -maxdepth 0 -type f -delete 2>/dev/null || true
+        log "  verwijderd: ${#sel[@]} _diag-logs ouder dan ${DIAG_DAYS} dagen ($(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B"))"
+      else
+        log "  zou verwijderen: ${#sel[@]} _diag-logs ouder dan ${DIAG_DAYS} dagen ($(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null || echo "${bytes}B"))"
+      fi
+      echo "$bytes" >> "$TOTAL_FILE"
+    fi
+  fi
+
+  # 4. Repo-checkouts die een job heeft laten liggen (crash/cancel).
+  if [ -d "$dir/_work" ]; then
+    for w in "$dir/_work"/*; do
+      [ -d "$w" ] || continue
+      case "$(basename "$w")" in
+        _tool|_actions|_update|_update.sh|_PipelineMapping|_temp) continue ;;
+      esac
+      if [ -n "$(find "$w" -maxdepth 0 -mmin +$((REPO_HOURS * 60)) 2>/dev/null)" ]; then
+        reclaim "$w" "checkout ouder dan ${REPO_HOURS} uur"
+      fi
+    done
+  fi
+
+  # 5. Tool-cache: alleen op verzoek, en alleen echt oude entries.
+  if [ "$TOOLS" -eq 1 ] && [ -d "$dir/_work/_tool" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      reclaim "$f" "tool-cache ouder dan ${TOOL_DAYS} dagen"
+    done < <(find "$dir/_work/_tool" -mindepth 1 -maxdepth 1 -mtime +"$TOOL_DAYS" 2>/dev/null)
+  fi
+done
+
+# 6. Docker: alleen dangling images en oude build-cache. Nooit getagde images.
+if command -v docker >/dev/null 2>&1; then
+  dangling=$(docker images -q --filter dangling=true 2>/dev/null | wc -l)
+  if [ "${dangling:-0}" -gt 0 ]; then
+    if [ "$APPLY" -eq 1 ]; then
+      freed=$(docker image prune -f 2>/dev/null | tail -1)
+      log "docker: dangling images opgeruimd (${dangling} stuks) — ${freed:-ok}"
+    else
+      log "docker: zou ${dangling} dangling image(s) opruimen"
+    fi
+  fi
+  if [ "$APPLY" -eq 1 ]; then
+    docker builder prune -f --filter until=24h >/dev/null 2>&1 || true
+  else
+    log "docker: zou build-cache ouder dan 24h opruimen"
+  fi
+fi
+
+total=$(awk '{s+=$1} END {print s+0}' "$TOTAL_FILE")
+log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")"

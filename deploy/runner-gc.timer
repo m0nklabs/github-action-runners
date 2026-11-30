@@ -1,0 +1,14 @@
+[Unit]
+Description=Dagelijkse opruiming van de self-hosted GitHub Actions runners
+
+[Timer]
+# Elke nacht, met een kwartier spreiding zodat het niet samenvalt met
+# andere nachtelijke taken. Persistent=false: een gemiste run wordt niet
+# ingehaald (opruimen is nooit urgent).
+OnCalendar=*-*-* 04:17:00
+RandomizedDelaySec=15min
+Persistent=false
+Unit=runner-gc.service
+
+[Install]
+WantedBy=timers.target

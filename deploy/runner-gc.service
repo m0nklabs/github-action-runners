@@ -1,0 +1,14 @@
+[Unit]
+Description=Conservatieve opruiming van de self-hosted GitHub Actions runners
+Documentation=https://github.com/m0nklabs/github-action-runners
+After=network-online.target
+
+[Service]
+Type=oneshot
+# De runner-mappen zijn eigendom van flip, dus dit draait zonder root.
+# Nice/IO-idle: nooit voorrang boven een job die net start.
+ExecStart=/home/flip/github-action-runners/bin/runner-gc.sh --apply
+Nice=10
+IOSchedulingClass=idle
+# De busy-check praat met de GitHub-API.
+TimeoutStartSec=15min
