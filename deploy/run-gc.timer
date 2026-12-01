@@ -1,0 +1,23 @@
+[Unit]
+Description=Nachtelijke rapportage over GitHub Actions-runs en artifacts
+
+[Timer]
+# 05:07 UTC, stated explicitly: a bare OnCalendar is LOCAL time, so on a
+# non-UTC host this would drift out of the intended order (Europe/Amsterdam
+# winter would put it at 04:07 UTC, before the 04:17 runner pass). It runs after
+# the runner-GC pass (04:17) and the monthly tool-cache pass (00:48), so the API
+# work never coincides with a busy nightly CI window and the two cleaners do not
+# compete.
+#
+# This unit REPORTS; it does not delete (see run-gc.service). The nightly journal
+# line is the periodic signal the operator asked for, while the actual deletion
+# stays a deliberate act.
+OnCalendar=*-*-* 05:07:00 UTC
+RandomizedDelaySec=30min
+# Persistent=false: een gemiste pass wordt niet ingehaald. Opruimen is nooit
+# urgent, en een oude timer mag niet midden in de werkdag afvuren.
+Persistent=false
+Unit=run-gc.service
+
+[Install]
+WantedBy=timers.target

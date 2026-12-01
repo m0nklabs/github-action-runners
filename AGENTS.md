@@ -38,6 +38,20 @@ architectuur.
    nooit `.runner`/`.credentials*`/`svc.sh`/`.path`, en nooit getagde
    docker-images. Een nieuwe klasse toevoegen: eerst droog draaien en de output
    reviewen.
+   **Uitzondering — routinematige opruiming aan de GitHub-kant:**
+   `bin/run-gc.sh` mag onbeheerd draaien (user-timer via
+   `deploy/install-run-gc-timer.sh`), om dezelfde reden: het heeft **twee
+   onafhankelijke poorten** (leeftijdsdrempel én keep-last-N per workflow,
+   standaard 14 dagen en 20), het raakt uitsluitend `status=completed` aan,
+   nooit een lopende run, en elke delete is idempotent (404 = al weg). Het
+   komt niet aan runners, services of bestanden op deze host, en het gaat
+   nooit buiten de eigen org (geen forks van derden). Dry run is default;
+   `--apply` is de enige manier om het echt te laten verwijderen.
+   **Die uitzondering geldt voor de rapportage, niet voor het verwijderen:** de
+   timer draait bewust zonder `--apply` en schrijft alleen wat er weg *zou*
+   kunnen. Verwijderen blijft een bewuste `--apply` door de operator of door een
+   agent die de uitvoer leest — run-historie van projecten gooi je niet
+   onbeheerd weg, hoe conservatief de poorten ook staan.
 6. **Generieke workflows taal-specifiek, geen wildgroei per project.** CI-kern
    en SAST horen in de centrale reusable workflows (`.github/workflows/*.yml`:
    `python-ci`, `frontend-ci`, `go-ci`, `rust-ci`, `c-cpp-ci`, `csharp-ci`,

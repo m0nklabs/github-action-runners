@@ -491,6 +491,116 @@ toolchain is slower (re-download); the disk wins whatever was stale. The 14-day
 threshold keeps anything recently used out of scope, and the busy gate keeps
 running jobs out of scope entirely.
 
+### Garbage collection on the GitHub side (`bin/run-gc.sh`)
+
+`bin/runner-gc.sh` keeps this host clean; it does nothing about the GitHub side.
+Completed workflow runs carry logs, artifacts carry blob storage, both count
+toward the org quota and both slow down every `/actions` listing.
+
+Measured 2026-12-01 across the 40 non-archived `m0nklabs` repos: **≥14 239 runs
+older than 14 days** and **2 645 artifacts**. That run count is a lower bound —
+the per-repo total for a *filtered* listing truncates at 2 500 (see below) and
+four repos sat exactly on that cap.
+
+```bash
+bin/run-gc.sh                          # dry run over the whole org
+bin/run-gc.sh --apply                  # actually clean up (bounded)
+bin/run-gc.sh --repo m0nklabs/oelala   # a single repo
+bin/run-gc.sh --days 30 --keep-last 5  # stricter
+```
+
+**What it removes, and why that is safe:**
+
+| Class | What | Safe because |
+|---|---|---|
+| artifacts | every artifact **of a run that is being deleted**, whatever its own timestamp | eligibility comes from the owning run, not from artifact age: a re-run can attach fresh artifacts to an old run and deleting that run destroys them anyway. A run's artifacts are deleted immediately before that run, so a rerun cannot attach anything unknown in between. Artifacts of a kept run stay with it, so keep-last protects the whole history; artifacts whose run no longer resolves are left to GitHub |
+| runs | `completed` runs before the cutoff, beyond the newest 20 per workflow | two independent gates: a run must be old **and** outside its workflow's keep-last window; `queued`/`in_progress`/`waiting`/`requested` are never touched |
+
+**The keep-last gate is per workflow, not per repo.** It keeps the newest 20 runs
+of *each* workflow, so a low-volume workflow never loses its whole history
+because a chatty one dominates the repo total. A kept run keeps its artifacts
+too — retention means the whole run, not just its logs.
+
+**Scope is enforced, not assumed.** Before a single delete, every resolved repo
+(and `ORG`/`PERSONAL`) is checked against a fixed owner allowlist: `m0nklabs`,
+plus `m0nk111` only with `--personal`. A foreign `--repo`, a redirected `ORG`, or
+an `ORG` override exits `2` without touching anything.
+
+**Two API facts this is built around** (measured 2026-12-01):
+
+- A *filtered* listing (`/actions/runs?created=<date>`) silently truncates at
+  2 500: `total_count` reports 2500 and the page past it is empty, even for a
+  repo with 6 560 runs. The script therefore pages unfiltered, newest first, and
+  filters client-side.
+- Offset pagination must not be mutated while paging: deleting an artifact
+  shifts the remaining ones onto earlier pages, so later pages silently skip
+  records. The artifact inventory is collected in full before the first delete.
+  For the same reason runs are deduplicated by id — a run pushed across a page
+  boundary by a concurrent insert would otherwise be counted twice and push a
+  protected run out of its keep-last window.
+
+Deleting a run also removes its artifacts, but only asynchronously: seconds
+later they are still listed, with `workflow_run.id` already nulled. That is why
+the artifacts of a doomed run are removed explicitly first, keeping the byte
+accounting truthful.
+
+**Failing closed.** A *failed* run or artifact listing, an artifact inventory
+that hits the page cap, or a repository discovery failure marks the pass red and
+skips that repository instead of deleting from a half picture — so a broken night
+is visible in the journal and in the unit's exit status, never a quiet success.
+
+A capped **run** list is handled differently, deliberately: it is a clean prefix
+of a newest-first sequence, so candidates found in it are genuinely eligible.
+Those are cleaned, the pass is labelled `PARTIAL`, and the next night continues
+from there. Failing closed instead would leave a >30k-run repository uncleaned
+and red every single night — an alarm that trains everyone to ignore alarms.
+
+The token's `workflow` scope is verified before any work starts, because listing
+runs succeeds without it: a missing scope would otherwise only appear as a `403`
+halfway through a pass.
+
+**Bounded and resumable, on purpose.** Every delete is one core API call against
+a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`
+(default 1000) bounds a pass, the script reports how many candidates are left,
+and the next night continues where this one stopped. Repos are handled in
+listing order; use `--repo` to target a specific one.
+
+The budget is 1000 rather than 1500 because exact accounting costs calls: each
+deletion may spend a status revalidation, an artifact-inventory check before the
+run delete, and the delete itself — three calls. 3 × 1000 plus the listing stays
+comfortably inside the 5 000/hour allowance; a larger pass would trip it, which
+is precisely the failure mode a bound exists to prevent.
+
+A dry run stops *collecting* at that same budget, so the largest repos report a
+floor rather than a total — it prints a `NOTE` line when that happens. Raise
+`--max-deletes` for a full count.
+
+**Bytes:** artifact sizes are summed exactly. The API exposes no log size for a
+run, so runs are reported as counts only — no invented bytes.
+
+**Periodic — reporting only, never deleting.** `deploy/install-run-gc-timer.sh`
+installs `run-gc.timer`, a systemd **user** timer (nightly
+`OnCalendar=*-*-* 05:07:00 UTC`, 30-minute spread, `Persistent=false`),
+deliberately after the 04:17 runner pass and the monthly tool-cache pass. The
+timezone is stated explicitly because a bare `OnCalendar` is *local* time — on a
+non-UTC host the pass would drift ahead of the runner GC. `--uninstall` removes it.
+
+The unit runs the script **without `--apply`**: every night it writes what it
+would remove to the journal, and nothing is deleted. Deleting stays one
+deliberate act (`--apply`) by whoever reads that line — the run history of
+repositories is not something to throw away unattended, however conservative the
+gates are.
+
+```bash
+./deploy/install-run-gc-timer.sh
+systemctl --user list-timers 'run-gc*.timer'
+./deploy/install-run-gc-timer.sh --uninstall
+```
+
+Measured on this repo on 2026-12-01: the dry run found 37 of 91 runs removable at
+the default thresholds, `--apply` deleted exactly those 37 (91 → 54), and a
+second pass found 0 — which is the idempotency check.
+
 ---
 
 ## Runner-update (naar een nieuwere actions/runner-versie)
