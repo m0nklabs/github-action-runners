@@ -513,12 +513,18 @@ bin/run-gc.sh --days 30 --keep-last 5  # stricter
 
 | Class | What | Safe because |
 |---|---|---|
-| artifacts | every artifact created before the cutoff | age threshold, default 14 days; deleted explicitly, one call each, `404` = already gone |
+| artifacts | artifacts created before the cutoff, **of runs that are being deleted** | same two gates as their run; artifacts of a kept run stay with it, so keep-last protects the whole history, and artifacts whose run no longer resolves are left to GitHub |
 | runs | `completed` runs before the cutoff, beyond the newest 20 per workflow | two independent gates: a run must be old **and** outside its workflow's keep-last window; `queued`/`in_progress`/`waiting`/`requested` are never touched |
 
 **The keep-last gate is per workflow, not per repo.** It keeps the newest 20 runs
 of *each* workflow, so a low-volume workflow never loses its whole history
-because a chatty one dominates the repo total.
+because a chatty one dominates the repo total. A kept run keeps its artifacts
+too — retention means the whole run, not just its logs.
+
+**Scope is enforced, not assumed.** Before a single delete, every resolved repo
+(and `ORG`/`PERSONAL`) is checked against a fixed owner allowlist: `m0nklabs`,
+plus `m0nk111` only with `--personal`. A foreign `--repo`, a redirected `ORG`, or
+an `ORG` override exits `2` without touching anything.
 
 **Two API facts this is built around** (measured 2026-12-01):
 
@@ -526,10 +532,17 @@ because a chatty one dominates the repo total.
   2 500: `total_count` reports 2500 and the page past it is empty, even for a
   repo with 6 560 runs. The script therefore pages unfiltered, newest first, and
   filters client-side.
-- Deleting a run removes its artifacts only asynchronously: seconds later they
-  are still listed, with `workflow_run.id` already nulled by the API. Artifacts
-  are therefore deleted first, on their own timestamp, instead of relying on
-  that cascade.
+- Offset pagination must not be mutated while paging: deleting an artifact
+  shifts the remaining ones onto earlier pages, so later pages silently skip
+  records. The artifact inventory is collected in full before the first delete.
+  For the same reason runs are deduplicated by id — a run pushed across a page
+  boundary by a concurrent insert would otherwise be counted twice and push a
+  protected run out of its keep-last window.
+
+Deleting a run also removes its artifacts, but only asynchronously: seconds
+later they are still listed, with `workflow_run.id` already nulled. That is why
+the artifacts of a doomed run are removed explicitly first, keeping the byte
+accounting truthful.
 
 **Bounded and resumable, on purpose.** Every delete is one core API call against
 a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`

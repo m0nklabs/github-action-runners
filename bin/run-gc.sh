@@ -14,20 +14,27 @@
 #   2. TWO independent gates: an age threshold (--days, default 14) AND
 #      keep-last-N per workflow (--keep-last, default 20). A run has to fail both
 #      to qualify, so recent history for debugging always survives.
-#   3. Artifacts before runs, each gated on its own created_at. They are deleted
-#      explicitly instead of being left to travel with the run: MEASURED
-#      2026-12-01, that cascade is asynchronous — 20s after deleting 4 runs, 3 of
-#      their artifacts were still listed and already had workflow_run.id nulled
-#      by the API; they cleared a few minutes later. Two consequences: the run id
-#      is not a usable key for "is this artifact still wanted", and a pass that
-#      trusts the cascade reports bytes it has not actually freed yet. One extra
-#      call per artifact buys exact accounting and a resumable pass.
+#   3. Artifacts are deleted before runs, but only for runs that are themselves
+#      being deleted. Artifacts of a kept run are left alone: keep-last protects
+#      the whole run, artifacts included — deleting them would keep the log while
+#      gutting the debugging history that the gate exists to preserve. Artifacts
+#      whose run cannot be resolved are left to GitHub. The inventory is fetched
+#      completely BEFORE anything is mutated: deleting while paging an offset
+#      list shifts records backwards and silently skips them.
+#      They are deleted explicitly instead of trusting the run cascade, which is
+#      asynchronous (MEASURED 2026-12-01: 20s after deleting 4 runs, 3 of their
+#      artifacts were still listed and already had workflow_run.id nulled, and
+#      they cleared minutes later). Explicit deletes keep the byte accounting
+#      truthful and the pass resumable.
 #   4. Every delete is idempotent: 404 means it is already gone, not an error.
 #   5. No silent degradation. If a repo's run listing fails, that whole repo is
 #      skipped (never delete on a half picture) and the outcome is red with the
 #      error line. A failed delete is red too.
 #   6. Scope: m0nklabs repos only. --personal adds the m0nk111 repos. --repo
-#      limits to the given repo(s). No third-party forks.
+#      limits to the given repo(s). No third-party forks. This is enforced as a
+#      hard gate over the whole resolved repo list (and over ORG/PERSONAL) before
+#      a single delete happens, so a foreign --repo or an ORG override cannot
+#      redirect the cleanup at someone else's repositories.
 #
 # API NOTE (measured 2026-12-01): a FILTERED listing
 # (/actions/runs?created=<date) silently truncates at 2500 results — total_count
@@ -104,6 +111,7 @@ trap 'rm -rf "$TMP"' EXIT
 RUNS_TSV="$TMP/runs.tsv"
 CAND_IDS="$TMP/cand.tsv"
 ARTS_TSV="$TMP/arts.tsv"
+ARTS_ELIGIBLE="$TMP/arts-eligible.tsv"
 RED=0
 DELETES=0                   # delete calls used (budget)
 STAT_RUNS=0
@@ -147,6 +155,41 @@ else
 fi
 sort -u "$REPO_LIST" -o "$REPO_LIST"
 REPO_COUNT=$(wc -l < "$REPO_LIST" | tr -d ' ')
+
+# Hard scope gate, before anything is read or deleted: this pool serves exactly
+# these owners. It also closes the environment bypass — ORG/PERSONAL pointing at
+# another owner, or --repo with a foreign owner, stops the run here.
+ALLOWED_OWNERS=(m0nklabs)
+[ "$INCLUDE_PERSONAL" -eq 1 ] && ALLOWED_OWNERS+=(m0nk111)
+owner_allowed() {
+  local owner=$1 a
+  for a in "${ALLOWED_OWNERS[@]}"; do
+    [ "$owner" = "$a" ] && return 0
+  done
+  return 1
+}
+owner_allowed "$ORG" || {
+  echo "ORG=${ORG} is outside the permitted owners (${ALLOWED_OWNERS[*]})" >&2
+  exit 2
+}
+if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
+  owner_allowed "$PERSONAL" || {
+    echo "PERSONAL=${PERSONAL} is outside the permitted owners (${ALLOWED_OWNERS[*]})" >&2
+    exit 2
+  }
+fi
+scope_bad=0
+while IFS= read -r repo; do
+  [ -n "$repo" ] || continue
+  owner_allowed "${repo%%/*}" || {
+    log "ERROR: repository outside the permitted scope: ${repo} (allowed owners: ${ALLOWED_OWNERS[*]})"
+    scope_bad=1
+  }
+done < "$REPO_LIST"
+if [ "$scope_bad" -eq 1 ]; then
+  log "RESULT: RED — refusing to run against repositories outside the permitted owners"
+  exit 2
+fi
 
 log "run-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), days=$DAYS, keep-last=$KEEP_LAST, max-deletes=$MAX_DELETES, repos=$REPO_COUNT)"
 log "cutoff: runs created before ${CUTOFF}"
@@ -210,8 +253,9 @@ while IFS= read -r repo; do
   [ "$capped" -eq 1 ] && log "WARNING: ${repo} has more than $((MAX_PAGES * 100)) runs; the count was capped"
 
   # A half listing is more dangerous than no listing: never delete based on an
-  # incomplete picture.
+  # incomplete picture — and a skipped repo is a failed pass, not a quiet one.
   if [ "$fetch_failed" -eq 1 ]; then
+    RED=1
     log "${repo}: SKIPPED (run listing incomplete)"
     continue
   fi
@@ -226,6 +270,10 @@ while IFS= read -r repo; do
   : > "$CAND_IDS"
   awk -F'\t' -v keep="$KEEP_LAST" -v cutoff="$CUTOFF" -v cand="$CAND_IDS" '
     {
+      # A run can repeat across offset-paginated pages when a new run is pushed
+      # in between. Counting it twice would push a protected run out of its
+      # keep-last window, so count each run id once.
+      if (seen_id[$1]++) next
       seen[$2]++
       if (seen[$2] <= keep) next       # keep-last gate
       if ($4 != "completed") next      # never touch a run that is still going
@@ -243,38 +291,65 @@ while IFS= read -r repo; do
   fi
 
   # 3. Every artifact older than the cutoff, deleted on its own and BEFORE the
-  #    runs. See safety note 3: run deletion does not reliably take artifacts
-  #    with it, and an orphan cannot be targeted afterwards.
-  arts_deleted=0
-  arts_bytes=0
+  #    runs, and only for runs that are themselves being deleted. See safety
+  #    note 3. The inventory is completed before the first delete: mutating an
+  #    offset-paginated list while paging makes later pages shift and skip.
+  : > "$ARTS_TSV"
   apage=1
+  art_failed=0
   while [ "$apage" -le "$MAX_PAGES" ]; do
     if ! art_json=$(gh api "/repos/${repo}/actions/artifacts?per_page=100&page=${apage}" 2>&1); then
       log "${repo}: ERROR fetching artifacts (page ${apage}): $(printf '%s' "$art_json" | head -1)"
-      RED=1
+      art_failed=1
       break
     fi
-    an=$(printf '%s' "$art_json" | jq -r '.artifacts | length' 2>/dev/null || echo 0)
-    [ "${an:-0}" -gt 0 ] || break
+    an=$(printf '%s' "$art_json" | jq -r 'if (.artifacts|type)=="array" then (.artifacts|length) else error("bad listing") end' 2>/dev/null || echo "")
+    if [ -z "$an" ]; then
+      log "${repo}: ERROR parsing artifacts (page ${apage})"
+      art_failed=1
+      break
+    fi
+    [ "$an" -gt 0 ] || break
     printf '%s' "$art_json" | jq -r --arg cutoff "$CUTOFF" '
       .artifacts[]
       | select(.created_at < $cutoff)
-      | [.id, .size_in_bytes, .name] | @tsv
-    ' > "$ARTS_TSV" 2>/dev/null || true
-    while IFS=$'\t' read -r aid abytes aname; do
-      [ -n "$aid" ] || continue
-      if [ "$APPLY" -eq 1 ]; then
-        rc=0
-        try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
-        if [ "$rc" -eq 1 ]; then LEFT_ARTIFACTS=$((LEFT_ARTIFACTS + 1)); continue; fi
-        [ "$rc" -eq 0 ] && arts_deleted=$((arts_deleted + 1))
-      else
-        arts_deleted=$((arts_deleted + 1))
-      fi
-      arts_bytes=$((arts_bytes + ${abytes:-0}))
-    done < "$ARTS_TSV"
+      | [.id, (.workflow_run.id // 0), .size_in_bytes, .name] | @tsv
+    ' >> "$ARTS_TSV" 2>/dev/null || true
     apage=$((apage + 1))
   done
+
+  # An incomplete artifact inventory means we cannot account for what a run delete
+  # would take with it, so the whole repo is skipped. That is a red outcome.
+  if [ "$art_failed" -eq 1 ]; then
+    RED=1
+    log "${repo}: SKIPPED (artifact listing incomplete, no runs deleted)"
+    continue
+  fi
+
+  # Only artifacts whose run is in the candidate set; the rest belong to kept or
+  # still-running runs and to GitHub's own cascade.
+  cut -f1 "$CAND_IDS" | sort -u > "$TMP/cand-ids.txt"
+  awk -F'\t' -v candfile="$TMP/cand-ids.txt" '
+    FILENAME == candfile { eligible[$1] = 1; next }
+    ($2 in eligible)
+  ' "$TMP/cand-ids.txt" "$ARTS_TSV" > "$ARTS_ELIGIBLE"
+
+  arts_deleted=0
+  arts_bytes=0
+  art_left=0
+  while IFS=$'\t' read -r aid run_id abytes aname; do
+    [ -n "$aid" ] || continue
+    if [ "$APPLY" -eq 1 ]; then
+      rc=0
+      try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
+      if [ "$rc" -eq 1 ]; then art_left=$((art_left + 1)); continue; fi
+      [ "$rc" -eq 0 ] && arts_deleted=$((arts_deleted + 1))
+    else
+      arts_deleted=$((arts_deleted + 1))
+    fi
+    arts_bytes=$((arts_bytes + ${abytes:-0}))
+  done < "$ARTS_ELIGIBLE"
+  LEFT_ARTIFACTS=$((LEFT_ARTIFACTS + art_left))
 
   # 4. The runs themselves (logs plus any remaining artifacts go with them).
   runs_deleted=0
