@@ -537,6 +537,10 @@ a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes
 and the next night continues where this one stopped. Repos are handled in
 listing order; use `--repo` to target a specific one.
 
+A dry run stops *collecting* at that same budget, so the largest repos report a
+floor rather than a total — it prints a `NOTE` line when that happens. Raise
+`--max-deletes` for a full count.
+
 **Bytes:** artifact sizes are summed exactly. The API exposes no log size for a
 run, so runs are reported as counts only — no invented bytes.
 

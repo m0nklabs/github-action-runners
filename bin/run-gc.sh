@@ -173,6 +173,7 @@ while IFS= read -r repo; do
   old_count=0
   fetch_failed=0
   capped=0
+  target_capped=0
   while [ "$page" -le "$MAX_PAGES" ]; do
     if ! page_json=$(gh api "/repos/${repo}/actions/runs?per_page=100&page=${page}" 2>&1); then
       log "${repo}: ERROR fetching runs (page ${page}): $(printf '%s' "$page_json" | head -1)"
@@ -198,7 +199,10 @@ while IFS= read -r repo; do
     old_count=$((old_count + page_old))
     # ISO-8601 UTC sorts lexicographically; everything after this page is older.
     if [ -n "$oldest" ] && [[ "$oldest" < "$CUTOFF" ]]; then
-      [ "$old_count" -ge "$target" ] && break
+      if [ "$old_count" -ge "$target" ]; then
+        target_capped=1
+        break
+      fi
     fi
     page=$((page + 1))
     [ "$page" -gt "$MAX_PAGES" ] && capped=1
@@ -231,6 +235,12 @@ while IFS= read -r repo; do
   ' "$RUNS_TSV"
 
   cand_count=$(wc -l < "$CAND_IDS" | tr -d ' ')
+
+  # A dry run stops collecting at --max-deletes worth of old runs, so a big repo
+  # under-reports its backlog. Say so rather than quietly reporting a low number.
+  if [ "$target_capped" -eq 1 ] && [ "$APPLY" -eq 0 ]; then
+    log "${repo}: NOTE — collection stopped at ${old_count} old runs (the --max-deletes budget); the real backlog may be larger, raise --max-deletes for a full count"
+  fi
 
   # 3. Every artifact older than the cutoff, deleted on its own and BEFORE the
   #    runs. See safety note 3: run deletion does not reliably take artifacts
