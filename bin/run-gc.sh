@@ -42,7 +42,8 @@
 #        - a capped ARTIFACT list is an inventory that cannot account for what a
 #          run delete would cascade, so it fails the repo closed.
 #      The token's `workflow` scope is verified up front: listing works without
-#      it, so a missing scope would otherwise surface as a 403 mid-pass.
+#      it, so a missing scope would otherwise surface as a 403 mid-pass. A probe
+#      that cannot read the scopes counts as unverified — never as a pass.
 #   6. Scope: m0nklabs repos only. --personal adds the m0nk111 repos. --repo
 #      limits to the given repo(s). No third-party forks. This is enforced as a
 #      hard gate over the whole resolved repo list (and over ORG/PERSONAL) before
@@ -176,33 +177,41 @@ try_delete() {  # try_delete <api-path> <label>
   return 2
 }
 
-REPO_LIST="$TMP/repos.txt"
-: > "$REPO_LIST"
-if [ "${#REPOS[@]}" -gt 0 ]; then
-  printf '%s\n' "${REPOS[@]}" > "$REPO_LIST"
-else
-  # Discovery is collected into temp files first: a partial write must never end
-  # up in the list we are about to act on, and stderr is quoted, not discarded.
-  if ! gh api "/orgs/${ORG}/repos" --paginate \
-    --jq '.[] | select(.archived|not) | .full_name' \
-    > "$TMP/org-repos.txt" 2>"$TMP/org-repos.err"; then
-    log "ERROR: could not list the repos of ${ORG}: $(head -n 1 "$TMP/org-repos.err" 2>/dev/null)"
-    exit 1
+log "run-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), days=$DAYS, keep-last=$KEEP_LAST, max-deletes=$MAX_DELETES)"
+log "cutoff: runs created before ${CUTOFF}"
+
+# The deletes need a `workflow` scoped token, but *listing* runs works without
+# it, so a missing scope would only surface as a 403 halfway through a pass.
+# Check it up front (the issue asks for exactly this). Fine-grained tokens expose
+# no scope header; then the check is skipped with a note instead of blocking.
+check_workflow_scope() {
+  local headers scopes
+  if ! headers=$(gh api -i /user 2>&1 | tr -d '\r'); then
+    # A failed probe is not a pass: the scope stays unverified, and deleting on an
+    # unverified scope is exactly what this check exists to prevent.
+    log "ERROR: could not read token scopes: $(printf '%s' "$headers" | head -1)"
+    return 1
   fi
-  cat "$TMP/org-repos.txt" >> "$REPO_LIST"
-  if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
-    if ! gh api "/users/${PERSONAL}/repos?type=owner" --paginate \
-      --jq '.[] | select(.archived|not) | .full_name' \
-      > "$TMP/personal-repos.txt" 2>"$TMP/personal-repos.err"; then
-      log "ERROR: could not list the repos of ${PERSONAL}: $(head -n 1 "$TMP/personal-repos.err" 2>/dev/null)"
-      log "RESULT: RED — refusing to run on a partial repository list"
-      exit 1
-    fi
-    cat "$TMP/personal-repos.txt" >> "$REPO_LIST"
+  scopes=$(printf '%s' "$headers" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes:[[:space:]]*//p' | head -1)
+  if [ -z "$scopes" ]; then
+    log "NOTE: token exposes no scope header (fine-grained token?); the workflow scope is assumed"
+    return 0
   fi
+  case ",$(printf '%s' "$scopes" | tr -d ' ')," in
+    *",workflow,"*) return 0 ;;
+  esac
+  log "ERROR: token has no 'workflow' scope (has: ${scopes}); run and artifact deletions need it"
+  return 1
+}
+
+if ! check_workflow_scope; then
+  if [ "$APPLY" -eq 1 ]; then
+    log "RESULT: RED — refusing to run --apply without a verified workflow scope"
+    exit 2
+  fi
+  RED=1
+  log "WARNING: dry run continues with an unverified workflow scope, but --apply would refuse"
 fi
-sort -u "$REPO_LIST" -o "$REPO_LIST"
-REPO_COUNT=$(wc -l < "$REPO_LIST" | tr -d ' ')
 
 # Hard scope gate, before anything is read or deleted: this pool serves exactly
 # these owners. It also closes the environment bypass — ORG/PERSONAL pointing at
@@ -226,6 +235,38 @@ if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
     exit 2
   }
 fi
+REPO_LIST="$TMP/repos.txt"
+: > "$REPO_LIST"
+if [ "${#REPOS[@]}" -gt 0 ]; then
+  printf '%s\n' "${REPOS[@]}" > "$REPO_LIST"
+else
+  # Discovery is collected into temp files first: a partial write must never end
+  # up in the list we are about to act on, and stderr is quoted, not discarded.
+  if ! gh api "/orgs/${ORG}/repos" --paginate \
+    --jq '.[] | select(.archived|not) | .full_name' \
+    > "$TMP/org-repos.txt" 2>"$TMP/org-repos.err"; then
+    log "ERROR: could not list the repos of ${ORG}: $(head -n 1 "$TMP/org-repos.err" 2>/dev/null)"
+    exit 1
+  fi
+  cat "$TMP/org-repos.txt" >> "$REPO_LIST"
+  if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
+    # /users/<name>/repos lists PUBLIC repos only; private ones would be silently
+    # dropped from the scope the operator asked for. /user/repos sees everything
+    # the token may access, so filter it down to the permitted personal owner.
+    if ! gh api "/user/repos?affiliation=owner&per_page=100" --paginate \
+      --jq ".[] | select(.archived|not) | select(.owner.login == \"${PERSONAL}\") | .full_name" \
+      > "$TMP/personal-repos.txt" 2>"$TMP/personal-repos.err"; then
+      log "ERROR: could not list the repos of ${PERSONAL}: $(head -n 1 "$TMP/personal-repos.err" 2>/dev/null)"
+      log "RESULT: RED — refusing to run on a partial repository list"
+      exit 1
+    fi
+    cat "$TMP/personal-repos.txt" >> "$REPO_LIST"
+  fi
+fi
+sort -u "$REPO_LIST" -o "$REPO_LIST"
+REPO_COUNT=$(wc -l < "$REPO_LIST" | tr -d ' ')
+log "targets: ${REPO_COUNT} repo(s)"
+
 scope_bad=0
 while IFS= read -r repo; do
   [ -n "$repo" ] || continue
@@ -239,38 +280,7 @@ if [ "$scope_bad" -eq 1 ]; then
   exit 2
 fi
 
-# The deletes need a `workflow` scoped token, but *listing* runs works without
-# it, so a missing scope would only surface as a 403 halfway through a pass.
-# Check it up front (the issue asks for exactly this). Fine-grained tokens expose
-# no scope header; then the check is skipped with a note instead of blocking.
-check_workflow_scope() {
-  local headers scopes
-  if ! headers=$(gh api -i /user 2>&1 | tr -d '\r'); then
-    log "WARNING: could not read token scopes; the workflow scope is unverified"
-    return 0
-  fi
-  scopes=$(printf '%s' "$headers" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes:[[:space:]]*//p' | head -1)
-  if [ -z "$scopes" ]; then
-    log "NOTE: token exposes no scope header (fine-grained token?); the workflow scope is assumed"
-    return 0
-  fi
-  case ",$(printf '%s' "$scopes" | tr -d ' ')," in
-    *",workflow,"*) return 0 ;;
-  esac
-  log "ERROR: token has no 'workflow' scope (has: ${scopes}); run and artifact deletions need it"
-  return 1
-}
 
-log "run-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), days=$DAYS, keep-last=$KEEP_LAST, max-deletes=$MAX_DELETES, repos=$REPO_COUNT)"
-log "cutoff: runs created before ${CUTOFF}"
-
-if ! check_workflow_scope; then
-  if [ "$APPLY" -eq 1 ]; then
-    log "RESULT: RED — refusing to run --apply without the workflow scope"
-    exit 2
-  fi
-  log "WARNING: dry run continues, but --apply would fail (add the workflow scope to the token)"
-fi
 
 while IFS= read -r repo; do
   [ -n "$repo" ] || continue
