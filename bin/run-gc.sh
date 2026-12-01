@@ -183,7 +183,24 @@ run_still_completed() {  # run_still_completed <repo> <run id>
     no)  return 1 ;;
   esac
   CHECK_CALLS=$((CHECK_CALLS + 1))
-  st=$(gh api "/repos/${repo}/actions/runs/${rid}" --jq '.status' 2>/dev/null || true)
+  local raw
+  if ! raw=$(gh api "/repos/${repo}/actions/runs/${rid}" 2>&1); then
+    case "$raw" in
+      # Already gone: that is the end state we want, not a fault.
+      *"HTTP 404"*|*"Not Found"*)
+        RUN_DONE_CACHE[$key]=no
+        log "  skip: run ${rid} no longer exists"
+        return 1 ;;
+    esac
+    # Any other failure (403, 5xx, auth) is NOT "cannot confirm, so proceed": the
+    # run is skipped and the pass is red, because treating a broken check as a
+    # pass is how data gets deleted on a failed API call.
+    RUN_DONE_CACHE[$key]=no
+    log "  ERROR: could not verify run ${rid}: $(printf '%s' "$raw" | head -1)"
+    RED=1
+    return 1
+  fi
+  st=$(printf '%s' "$raw" | jq -r '.status // ""' 2>/dev/null || true)
   if [ "$st" = "completed" ]; then
     RUN_DONE_CACHE[$key]=yes
     return 0
