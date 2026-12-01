@@ -513,7 +513,7 @@ bin/run-gc.sh --days 30 --keep-last 5  # stricter
 
 | Class | What | Safe because |
 |---|---|---|
-| artifacts | artifacts created before the cutoff, **of runs that are being deleted** | same two gates as their run; artifacts of a kept run stay with it, so keep-last protects the whole history, and artifacts whose run no longer resolves are left to GitHub |
+| artifacts | every artifact **of a run that is being deleted**, whatever its own timestamp | eligibility comes from the owning run, not from artifact age: a re-run can attach fresh artifacts to an old run and deleting that run destroys them anyway. Artifacts of a kept run stay with it, so keep-last protects the whole history; artifacts whose run no longer resolves are left to GitHub |
 | runs | `completed` runs before the cutoff, beyond the newest 20 per workflow | two independent gates: a run must be old **and** outside its workflow's keep-last window; `queued`/`in_progress`/`waiting`/`requested` are never touched |
 
 **The keep-last gate is per workflow, not per repo.** It keeps the newest 20 runs
@@ -544,6 +544,12 @@ later they are still listed, with `workflow_run.id` already nulled. That is why
 the artifacts of a doomed run are removed explicitly first, keeping the byte
 accounting truthful.
 
+**Failing closed.** An incomplete run or artifact listing, a pagination cap that
+is hit before the end of a list, or a repository discovery failure marks the
+pass red and skips that repository instead of deleting from a half picture — so
+a broken night is visible in the journal and in the unit's exit status, never a
+quiet success.
+
 **Bounded and resumable, on purpose.** Every delete is one core API call against
 a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`
 (default 1500) bounds a pass, the script reports how many candidates are left,
@@ -558,9 +564,11 @@ floor rather than a total — it prints a `NOTE` line when that happens. Raise
 run, so runs are reported as counts only — no invented bytes.
 
 **Periodic:** `deploy/install-run-gc-timer.sh` installs `run-gc.timer`, a
-systemd **user** timer (nightly 05:07 UTC, 30-minute spread,
-`Persistent=false`), deliberately after the 04:17 runner pass and the monthly
-tool-cache pass. `--uninstall` removes it again.
+systemd **user** timer (nightly `OnCalendar=*-*-* 05:07:00 UTC`, 30-minute
+spread, `Persistent=false`), deliberately after the 04:17 runner pass and the
+monthly tool-cache pass. The timezone is stated explicitly because a bare
+`OnCalendar` is *local* time — on a non-UTC host the pass would drift ahead of
+the runner GC. `--uninstall` removes it again.
 
 ```bash
 ./deploy/install-run-gc-timer.sh

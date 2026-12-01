@@ -18,9 +18,12 @@
 #      being deleted. Artifacts of a kept run are left alone: keep-last protects
 #      the whole run, artifacts included — deleting them would keep the log while
 #      gutting the debugging history that the gate exists to preserve. Artifacts
-#      whose run cannot be resolved are left to GitHub. The inventory is fetched
-#      completely BEFORE anything is mutated: deleting while paging an offset
-#      list shifts records backwards and silently skips them.
+#      whose run cannot be resolved are left to GitHub. Eligibility comes from the
+#      owning run, never from the artifact's own timestamp: a re-run can attach
+#      fresh artifacts to an old run and the run delete would take them anyway, so
+#      an age filter would hide bytes this pass actually destroys. The inventory is
+#      fetched completely BEFORE anything is mutated: deleting while paging an
+#      offset list shifts records backwards and silently skips them.
 #      They are deleted explicitly instead of trusting the run cascade, which is
 #      asynchronous (MEASURED 2026-12-01: 20s after deleting 4 runs, 3 of their
 #      artifacts were still listed and already had workflow_run.id nulled, and
@@ -72,7 +75,7 @@ DAYS=${RUN_GC_DAYS:-14}
 KEEP_LAST=${RUN_GC_KEEP_LAST:-20}
 MAX_DELETES=${RUN_GC_MAX_DELETES:-1500}
 INCLUDE_PERSONAL=0
-MAX_PAGES=300
+MAX_PAGES=${RUN_GC_MAX_PAGES:-300}
 REPOS=()
 
 usage() {
@@ -120,6 +123,28 @@ STAT_BYTES=0
 LEFT_RUNS=0                 # candidates the budget did not reach
 LEFT_ARTIFACTS=0
 
+# Candidate rule, shared by the paging loop (to know when it has collected
+# enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
+# workflow, then require status=completed AND an age below the cutoff.
+# Prints the number of candidates; the list lands in $CAND_IDS.
+compute_candidates() {
+  : > "$CAND_IDS"
+  awk -F'\t' -v keep="$KEEP_LAST" -v cutoff="$CUTOFF" -v cand="$CAND_IDS" '
+    {
+      # A run can repeat across offset-paginated pages when a new run is pushed
+      # in between. Counting it twice would push a protected run out of its
+      # keep-last window, so count each run id once.
+      if (seen_id[$1]++) next
+      seen[$2]++
+      if (seen[$2] <= keep) next       # keep-last gate
+      if ($4 != "completed") next      # never touch a run that is still going
+      if ($3 >= cutoff) next           # age gate (ISO comparison)
+      print $1 "\t" $3 >> cand
+    }
+  ' "$RUNS_TSV"
+  wc -l < "$CAND_IDS" | tr -d ' '
+}
+
 # One delete, with budget enforcement. 404 means already gone (idempotent, not
 # an error). Exit codes: 0 = gone (or was gone), 1 = budget spent, 2 = error
 # (sets RED).
@@ -145,12 +170,24 @@ REPO_LIST="$TMP/repos.txt"
 if [ "${#REPOS[@]}" -gt 0 ]; then
   printf '%s\n' "${REPOS[@]}" > "$REPO_LIST"
 else
-  gh api "/orgs/${ORG}/repos" --paginate --jq '.[] | select(.archived|not) | .full_name' \
-    > "$REPO_LIST" 2>/dev/null || { log "ERROR: could not list the repos of ${ORG}"; exit 1; }
+  # Discovery is collected into temp files first: a partial write must never end
+  # up in the list we are about to act on, and stderr is quoted, not discarded.
+  if ! gh api "/orgs/${ORG}/repos" --paginate \
+    --jq '.[] | select(.archived|not) | .full_name' \
+    > "$TMP/org-repos.txt" 2>"$TMP/org-repos.err"; then
+    log "ERROR: could not list the repos of ${ORG}: $(head -n 1 "$TMP/org-repos.err" 2>/dev/null)"
+    exit 1
+  fi
+  cat "$TMP/org-repos.txt" >> "$REPO_LIST"
   if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
-    gh api "/users/${PERSONAL}/repos?type=owner" --paginate \
+    if ! gh api "/users/${PERSONAL}/repos?type=owner" --paginate \
       --jq '.[] | select(.archived|not) | .full_name' \
-      >> "$REPO_LIST" 2>/dev/null || log "WARNING: could not list the repos of ${PERSONAL}"
+      > "$TMP/personal-repos.txt" 2>"$TMP/personal-repos.err"; then
+      log "ERROR: could not list the repos of ${PERSONAL}: $(head -n 1 "$TMP/personal-repos.err" 2>/dev/null)"
+      log "RESULT: RED — refusing to run on a partial repository list"
+      exit 1
+    fi
+    cat "$TMP/personal-repos.txt" >> "$REPO_LIST"
   fi
 fi
 sort -u "$REPO_LIST" -o "$REPO_LIST"
@@ -209,11 +246,15 @@ while IFS= read -r repo; do
     target=$remaining
   fi
 
-  # 1. Fetch runs: page unfiltered, newest first. Stop once we are past the
-  #    cutoff AND have seen enough old runs.
+  # 1. Fetch runs: page unfiltered, newest first. Stop once we have collected
+  #    enough DELETION-ELIGIBLE candidates. Counting merely old runs would stall
+  #    forever when keep-last protects a long prefix of them: the loop would stop
+  #    before ever reaching the first eligible run.
   : > "$RUNS_TSV"
   page=1
-  old_count=0
+  cand_so_far=0
+  crossed=0
+  stuck=0
   fetch_failed=0
   capped=0
   target_capped=0
@@ -239,11 +280,24 @@ while IFS= read -r repo; do
 
     printf '%s' "$page_json" | jq -r \
       '.workflow_runs[] | [.id, .workflow_id, .created_at, .status] | @tsv' >> "$RUNS_TSV"
-    old_count=$((old_count + page_old))
     # ISO-8601 UTC sorts lexicographically; everything after this page is older.
     if [ -n "$oldest" ] && [[ "$oldest" < "$CUTOFF" ]]; then
-      if [ "$old_count" -ge "$target" ]; then
-        target_capped=1
+      crossed=1
+    fi
+    if [ "$page_old" -gt 0 ]; then
+      cand_so_far=$(compute_candidates)
+    fi
+    if [ "$cand_so_far" -ge "$target" ]; then
+      target_capped=1
+      break
+    fi
+    # Past the cutoff with nothing eligible in sight: keep-last is protecting
+    # everything. Give it a few more pages, then stop instead of paging a whole
+    # repository for nothing.
+    if [ "$crossed" -eq 1 ] && [ "$cand_so_far" -eq 0 ]; then
+      stuck=$((stuck + 1))
+      if [ "$stuck" -ge 5 ]; then
+        log "${repo}: NOTE — stopped ${stuck} pages past the cutoff with no eligible candidate; keep-last protects everything in range"
         break
       fi
     fi
@@ -263,31 +317,15 @@ while IFS= read -r repo; do
   total_runs=$(wc -l < "$RUNS_TSV" | tr -d ' ')
   [ "$total_runs" -gt 0 ] || continue
 
-  # 2. Determine candidates: keep the newest KEEP_LAST per workflow, and from the
-  #    rest only the ones that are completed AND older than the cutoff. The list
-  #    is newest-first, so the first KEEP_LAST hits per workflow are the newest
-  #    of that workflow.
-  : > "$CAND_IDS"
-  awk -F'\t' -v keep="$KEEP_LAST" -v cutoff="$CUTOFF" -v cand="$CAND_IDS" '
-    {
-      # A run can repeat across offset-paginated pages when a new run is pushed
-      # in between. Counting it twice would push a protected run out of its
-      # keep-last window, so count each run id once.
-      if (seen_id[$1]++) next
-      seen[$2]++
-      if (seen[$2] <= keep) next       # keep-last gate
-      if ($4 != "completed") next      # never touch a run that is still going
-      if ($3 >= cutoff) next           # age gate (ISO comparison)
-      print $1 "\t" $3 >> cand
-    }
-  ' "$RUNS_TSV"
+  # 2. Final candidate list for this repo (same rule the loop used to decide it
+  #    had collected enough).
+  cand_count=$(compute_candidates)
 
-  cand_count=$(wc -l < "$CAND_IDS" | tr -d ' ')
-
-  # A dry run stops collecting at --max-deletes worth of old runs, so a big repo
-  # under-reports its backlog. Say so rather than quietly reporting a low number.
+  # A dry run stops collecting once it has --max-deletes worth of candidates, so
+  # a big repo under-reports its backlog. Say so rather than quietly reporting a
+  # low number.
   if [ "$target_capped" -eq 1 ] && [ "$APPLY" -eq 0 ]; then
-    log "${repo}: NOTE — collection stopped at ${old_count} old runs (the --max-deletes budget); the real backlog may be larger, raise --max-deletes for a full count"
+    log "${repo}: NOTE — collection stopped at ${cand_count} candidates (the --max-deletes budget); the real backlog may be larger, raise --max-deletes for a full count"
   fi
 
   # 3. Every artifact older than the cutoff, deleted on its own and BEFORE the
@@ -310,13 +348,22 @@ while IFS= read -r repo; do
       break
     fi
     [ "$an" -gt 0 ] || break
-    printf '%s' "$art_json" | jq -r --arg cutoff "$CUTOFF" '
+    # No age filter here: a re-run can attach recent artifacts to an old run, and
+    # the run delete would still destroy them. Eligibility is decided by the
+    # owning run below, so nothing is cascaded uncounted.
+    printf '%s' "$art_json" | jq -r '
       .artifacts[]
-      | select(.created_at < $cutoff)
       | [.id, (.workflow_run.id // 0), .size_in_bytes, .name] | @tsv
     ' >> "$ARTS_TSV" 2>/dev/null || true
     apage=$((apage + 1))
   done
+  # Running off the page cap means we never saw the end of the list: an
+  # incomplete inventory, which must fail the repo closed rather than report a
+  # clean pass over artifacts that were never counted.
+  if [ "$apage" -gt "$MAX_PAGES" ]; then
+    log "${repo}: ERROR artifact listing exceeded ${MAX_PAGES} pages; inventory incomplete"
+    art_failed=1
+  fi
 
   # An incomplete artifact inventory means we cannot account for what a run delete
   # would take with it, so the whole repo is skipped. That is a red outcome.
