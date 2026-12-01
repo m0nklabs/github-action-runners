@@ -502,13 +502,22 @@ while IFS= read -r repo; do
   arts_deleted=0
   arts_bytes=0
   art_left=0
+  art_total=$(wc -l < "$ARTS_ELIGIBLE" | tr -d ' ')
   while IFS=$'\t' read -r aid run_id abytes aname; do
     [ -n "$aid" ] || continue
+    # Never pay a status call for a delete the budget will refuse.
+    if [ "$APPLY" -eq 1 ] && [ "$DELETES" -ge "$MAX_DELETES" ]; then
+      art_left=$((art_total - arts_deleted))
+      break
+    fi
     run_still_completed "$repo" "$run_id" || continue
     if [ "$APPLY" -eq 1 ]; then
       rc=0
       try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
-      if [ "$rc" -eq 1 ]; then art_left=$((art_left + 1)); continue; fi
+      if [ "$rc" -eq 1 ]; then
+        art_left=$((art_left + art_total - arts_deleted))
+        break
+      fi
       # A failed delete (rc=2) reclaims nothing, so it must not reach the byte
       # count: the yield would claim storage that is still there.
       [ "$rc" -ne 0 ] && continue
@@ -525,6 +534,10 @@ while IFS= read -r repo; do
   runs_left=0
   while IFS=$'\t' read -r rid rcreated; do
     [ -n "$rid" ] || continue
+    if [ "$APPLY" -eq 1 ] && [ "$DELETES" -ge "$MAX_DELETES" ]; then
+      runs_left=$((cand_count - runs_deleted))
+      break
+    fi
     run_still_completed "$repo" "$rid" || continue
     if [ "$APPLY" -eq 1 ]; then
       rc=0
