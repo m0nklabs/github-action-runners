@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+#
+# install-run-gc-timer.sh — install the nightly GitHub-side cleanup (completed
+# workflow runs and their artifacts) as a systemd USER timer.
+#
+# Why user scope: `gh` is authenticated in the user scope, the script only talks
+# to the GitHub API and touches no root-owned path. Linger is enabled on this
+# host, so the timer also fires without a login session.
+#
+# The timer is separate from runner-gc.timer on purpose: this one needs no busy
+# gate on the runners (it never touches the host) but does need a `workflow`
+# scoped token. Keeping them apart means one can be disabled without the other.
+#
+# Gebruik: ./deploy/install-run-gc-timer.sh [--uninstall]
+#
+set -euo pipefail
+
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+UNIT_DIR="${HOME}/.config/systemd/user"
+
+# Print the header comment block only: stop at the first non-comment line, so
+# --help can never leak executable code when the header grows or shrinks.
+usage() {
+  awk 'NR > 1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else { exit } }' "${BASH_SOURCE[0]}"
+}
+
+UNINSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --uninstall) UNINSTALL=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  systemctl --user disable --now run-gc.timer 2>/dev/null || true
+  rm -f "${UNIT_DIR}/run-gc.timer" "${UNIT_DIR}/run-gc.service"
+  systemctl --user daemon-reload
+  echo "run-gc timer removed."
+  exit 0
+fi
+
+mkdir -p "${UNIT_DIR}"
+# The unit is generated with the real BASE_DIR: a hard-coded ExecStart would
+# point at another checkout when installed from elsewhere.
+sed "s|^ExecStart=.*|ExecStart=${BASE_DIR}/bin/run-gc.sh --apply|" \
+  "${BASE_DIR}/deploy/run-gc.service" > "${UNIT_DIR}/run-gc.service"
+install -m 0644 "${BASE_DIR}/deploy/run-gc.timer" "${UNIT_DIR}/run-gc.timer"
+
+# De unit verwijst naar het vaste pad; het script moet uitvoerbaar zijn.
+chmod +x "${BASE_DIR}/bin/run-gc.sh"
+
+systemctl --user daemon-reload
+systemctl --user enable --now run-gc.timer
+
+echo "Installed. Next runs:"
+systemctl --user list-timers 'run-gc*.timer' --no-pager 2>/dev/null | head -5 || true
+echo "Dry-run once:   ${BASE_DIR}/bin/run-gc.sh"
+echo "Apply for real: ${BASE_DIR}/bin/run-gc.sh --apply"

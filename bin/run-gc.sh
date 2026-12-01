@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+#
+# run-gc.sh — safe cleanup of completed GitHub Actions workflow runs and their
+# artifacts.
+#
+# The host side is bin/runner-gc.sh (disk on this machine). This is the GitHub
+# side: completed workflow runs carry logs, artifacts carry blob storage. Both
+# count toward the quota and slow the API down. This is a DRY RUN by default:
+# it only reports. With --apply it actually deletes.
+#
+# SAFETY MODEL (in this order):
+#   1. status=completed only. queued/in_progress/waiting/requested are never
+#      touched, even when they are old.
+#   2. TWO independent gates: an age threshold (--days, default 14) AND
+#      keep-last-N per workflow (--keep-last, default 20). A run has to fail both
+#      to qualify, so recent history for debugging always survives.
+#   3. Artifacts before runs, each gated on its own created_at. They are deleted
+#      explicitly instead of being left to travel with the run: MEASURED
+#      2026-12-01, that cascade is asynchronous — 20s after deleting 4 runs, 3 of
+#      their artifacts were still listed and already had workflow_run.id nulled
+#      by the API; they cleared a few minutes later. Two consequences: the run id
+#      is not a usable key for "is this artifact still wanted", and a pass that
+#      trusts the cascade reports bytes it has not actually freed yet. One extra
+#      call per artifact buys exact accounting and a resumable pass.
+#   4. Every delete is idempotent: 404 means it is already gone, not an error.
+#   5. No silent degradation. If a repo's run listing fails, that whole repo is
+#      skipped (never delete on a half picture) and the outcome is red with the
+#      error line. A failed delete is red too.
+#   6. Scope: m0nklabs repos only. --personal adds the m0nk111 repos. --repo
+#      limits to the given repo(s). No third-party forks.
+#
+# API NOTE (measured 2026-12-01): a FILTERED listing
+# (/actions/runs?created=<date) silently truncates at 2500 results — total_count
+# reports 2500 and the page past 2500 is empty, even for a repo with 6500 runs.
+# Note also that created=<date> is inclusive of that whole day, not a midnight
+# cutoff. This script therefore pages UNFILTERED (newest first) and filters
+# client-side.
+#
+# RATE LIMIT NOTE: every delete is one core API call against a 5000/hour budget,
+# so a single pass can never clear 14k runs. --max-deletes (default 1500) bounds
+# a pass and the script reports what is left for the next one. That is
+# deliberate: a bounded, resumable pass is safer than a run that dies halfway on
+# a 403. The backlog shrinks over several nights; repos are handled in listing
+# order (use --repo to target specific ones).
+#
+# BYTES: artifacts expose size_in_bytes and those are summed exactly. The API
+# exposes no log size for a run, so runs are reported as counts only — no
+# invented bytes.
+#
+# Requires: gh (authenticated; a token with `workflow` scope for the deletes)
+# and jq.
+#
+# Usage:
+#   bin/run-gc.sh                          # dry run over the whole org
+#   bin/run-gc.sh --apply                  # actually clean up (bounded)
+#   bin/run-gc.sh --repo m0nklabs/oelala   # a single repo
+#   bin/run-gc.sh --days 30 --keep-last 5  # stricter
+#
+set -euo pipefail
+
+ORG=${ORG:-m0nklabs}
+PERSONAL=${PERSONAL:-m0nk111}
+APPLY=0
+DAYS=${RUN_GC_DAYS:-14}
+KEEP_LAST=${RUN_GC_KEEP_LAST:-20}
+MAX_DELETES=${RUN_GC_MAX_DELETES:-1500}
+INCLUDE_PERSONAL=0
+MAX_PAGES=300
+REPOS=()
+
+usage() {
+  awk 'NR > 1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else { exit } }' "${BASH_SOURCE[0]}"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --days) DAYS=${2:?--days needs a value}; shift ;;
+    --keep-last) KEEP_LAST=${2:?--keep-last needs a value}; shift ;;
+    --max-deletes) MAX_DELETES=${2:?--max-deletes needs a value}; shift ;;
+    --repo) REPOS+=("${2:?--repo needs owner/name}"); shift ;;
+    --personal) INCLUDE_PERSONAL=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+for pair in "days:$DAYS" "keep-last:$KEEP_LAST" "max-deletes:$MAX_DELETES"; do
+  case "${pair#*:}" in
+    ''|*[!0-9]*) echo "--${pair%%:*} must be a non-negative integer" >&2; exit 2 ;;
+  esac
+done
+
+command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
+command -v jq >/dev/null 2>&1 || { echo "jq not found" >&2; exit 2; }
+
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+
+CUTOFF=$(date -u -d "${DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+RUNS_TSV="$TMP/runs.tsv"
+CAND_IDS="$TMP/cand.tsv"
+ARTS_TSV="$TMP/arts.tsv"
+RED=0
+DELETES=0                   # delete calls used (budget)
+STAT_RUNS=0
+STAT_ARTIFACTS=0
+STAT_BYTES=0
+LEFT_RUNS=0                 # candidates the budget did not reach
+LEFT_ARTIFACTS=0
+
+# One delete, with budget enforcement. 404 means already gone (idempotent, not
+# an error). Exit codes: 0 = gone (or was gone), 1 = budget spent, 2 = error
+# (sets RED).
+try_delete() {  # try_delete <api-path> <label>
+  local path=$1 label=$2 out
+  if [ "$DELETES" -ge "$MAX_DELETES" ]; then
+    return 1
+  fi
+  DELETES=$((DELETES + 1))
+  if out=$(gh api -X DELETE "$path" 2>&1); then
+    return 0
+  fi
+  case "$out" in
+    *"HTTP 404"*|*"Not Found"*) return 0 ;;
+  esac
+  log "  ERROR deleting ${label}: $(printf '%s' "$out" | head -1)"
+  RED=1
+  return 2
+}
+
+REPO_LIST="$TMP/repos.txt"
+: > "$REPO_LIST"
+if [ "${#REPOS[@]}" -gt 0 ]; then
+  printf '%s\n' "${REPOS[@]}" > "$REPO_LIST"
+else
+  gh api "/orgs/${ORG}/repos" --paginate --jq '.[] | select(.archived|not) | .full_name' \
+    > "$REPO_LIST" 2>/dev/null || { log "ERROR: could not list the repos of ${ORG}"; exit 1; }
+  if [ "$INCLUDE_PERSONAL" -eq 1 ]; then
+    gh api "/users/${PERSONAL}/repos?type=owner" --paginate \
+      --jq '.[] | select(.archived|not) | .full_name' \
+      >> "$REPO_LIST" 2>/dev/null || log "WARNING: could not list the repos of ${PERSONAL}"
+  fi
+fi
+sort -u "$REPO_LIST" -o "$REPO_LIST"
+REPO_COUNT=$(wc -l < "$REPO_LIST" | tr -d ' ')
+
+log "run-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), days=$DAYS, keep-last=$KEEP_LAST, max-deletes=$MAX_DELETES, repos=$REPO_COUNT)"
+log "cutoff: runs created before ${CUTOFF}"
+
+while IFS= read -r repo; do
+  [ -n "$repo" ] || continue
+
+  # How many candidates do we want to see for this repo? No more than the budget
+  # that is left — paging deeper would only spend calls we cannot use anyway.
+  target=$MAX_DELETES
+  if [ "$APPLY" -eq 1 ]; then
+    remaining=$((MAX_DELETES - DELETES))
+    if [ "$remaining" -le 0 ]; then
+      log "budget spent (${DELETES}/${MAX_DELETES} delete calls) — remaining repos are not inspected"
+      break
+    fi
+    target=$remaining
+  fi
+
+  # 1. Fetch runs: page unfiltered, newest first. Stop once we are past the
+  #    cutoff AND have seen enough old runs.
+  : > "$RUNS_TSV"
+  page=1
+  old_count=0
+  fetch_failed=0
+  capped=0
+  while [ "$page" -le "$MAX_PAGES" ]; do
+    if ! page_json=$(gh api "/repos/${repo}/actions/runs?per_page=100&page=${page}" 2>&1); then
+      log "${repo}: ERROR fetching runs (page ${page}): $(printf '%s' "$page_json" | head -1)"
+      fetch_failed=1
+      break
+    fi
+    meta=$(printf '%s' "$page_json" | jq -r --arg c "$CUTOFF" '
+      [ (.workflow_runs | length),
+        ([.workflow_runs[].created_at] | min // ""),
+        ([.workflow_runs[] | select(.created_at < $c)] | length) ] | @tsv
+    ' 2>/dev/null) || meta=""
+    if [ -z "$meta" ]; then
+      log "${repo}: ERROR parsing runs (page ${page})"
+      fetch_failed=1
+      break
+    fi
+    IFS=$'\t' read -r n oldest page_old <<< "$meta" || true
+    n=${n:-0}; page_old=${page_old:-0}
+    [ "$n" -gt 0 ] || break
+
+    printf '%s' "$page_json" | jq -r \
+      '.workflow_runs[] | [.id, .workflow_id, .created_at, .status] | @tsv' >> "$RUNS_TSV"
+    old_count=$((old_count + page_old))
+    # ISO-8601 UTC sorts lexicographically; everything after this page is older.
+    if [ -n "$oldest" ] && [[ "$oldest" < "$CUTOFF" ]]; then
+      [ "$old_count" -ge "$target" ] && break
+    fi
+    page=$((page + 1))
+    [ "$page" -gt "$MAX_PAGES" ] && capped=1
+  done
+  [ "$capped" -eq 1 ] && log "WARNING: ${repo} has more than $((MAX_PAGES * 100)) runs; the count was capped"
+
+  # A half listing is more dangerous than no listing: never delete based on an
+  # incomplete picture.
+  if [ "$fetch_failed" -eq 1 ]; then
+    log "${repo}: SKIPPED (run listing incomplete)"
+    continue
+  fi
+
+  total_runs=$(wc -l < "$RUNS_TSV" | tr -d ' ')
+  [ "$total_runs" -gt 0 ] || continue
+
+  # 2. Determine candidates: keep the newest KEEP_LAST per workflow, and from the
+  #    rest only the ones that are completed AND older than the cutoff. The list
+  #    is newest-first, so the first KEEP_LAST hits per workflow are the newest
+  #    of that workflow.
+  : > "$CAND_IDS"
+  awk -F'\t' -v keep="$KEEP_LAST" -v cutoff="$CUTOFF" -v cand="$CAND_IDS" '
+    {
+      seen[$2]++
+      if (seen[$2] <= keep) next       # keep-last gate
+      if ($4 != "completed") next      # never touch a run that is still going
+      if ($3 >= cutoff) next           # age gate (ISO comparison)
+      print $1 "\t" $3 >> cand
+    }
+  ' "$RUNS_TSV"
+
+  cand_count=$(wc -l < "$CAND_IDS" | tr -d ' ')
+
+  # 3. Every artifact older than the cutoff, deleted on its own and BEFORE the
+  #    runs. See safety note 3: run deletion does not reliably take artifacts
+  #    with it, and an orphan cannot be targeted afterwards.
+  arts_deleted=0
+  arts_bytes=0
+  apage=1
+  while [ "$apage" -le "$MAX_PAGES" ]; do
+    if ! art_json=$(gh api "/repos/${repo}/actions/artifacts?per_page=100&page=${apage}" 2>&1); then
+      log "${repo}: ERROR fetching artifacts (page ${apage}): $(printf '%s' "$art_json" | head -1)"
+      RED=1
+      break
+    fi
+    an=$(printf '%s' "$art_json" | jq -r '.artifacts | length' 2>/dev/null || echo 0)
+    [ "${an:-0}" -gt 0 ] || break
+    printf '%s' "$art_json" | jq -r --arg cutoff "$CUTOFF" '
+      .artifacts[]
+      | select(.created_at < $cutoff)
+      | [.id, .size_in_bytes, .name] | @tsv
+    ' > "$ARTS_TSV" 2>/dev/null || true
+    while IFS=$'\t' read -r aid abytes aname; do
+      [ -n "$aid" ] || continue
+      if [ "$APPLY" -eq 1 ]; then
+        rc=0
+        try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
+        if [ "$rc" -eq 1 ]; then LEFT_ARTIFACTS=$((LEFT_ARTIFACTS + 1)); continue; fi
+        [ "$rc" -eq 0 ] && arts_deleted=$((arts_deleted + 1))
+      else
+        arts_deleted=$((arts_deleted + 1))
+      fi
+      arts_bytes=$((arts_bytes + ${abytes:-0}))
+    done < "$ARTS_TSV"
+    apage=$((apage + 1))
+  done
+
+  # 4. The runs themselves (logs plus any remaining artifacts go with them).
+  runs_deleted=0
+  runs_left=0
+  while IFS=$'\t' read -r rid rcreated; do
+    [ -n "$rid" ] || continue
+    if [ "$APPLY" -eq 1 ]; then
+      rc=0
+      try_delete "/repos/${repo}/actions/runs/${rid}" "run ${rid} (${rcreated})" || rc=$?
+      if [ "$rc" -eq 1 ]; then
+        runs_left=$((cand_count - runs_deleted))
+        break
+      fi
+      [ "$rc" -eq 0 ] && runs_deleted=$((runs_deleted + 1))
+    else
+      runs_deleted=$((runs_deleted + 1))
+    fi
+  done < "$CAND_IDS"
+
+  if [ "$runs_deleted" -gt 0 ] || [ "$arts_deleted" -gt 0 ]; then
+    log "${repo}: $([ "$APPLY" -eq 1 ] && echo deleted || echo 'would delete') — runs=${runs_deleted} artifacts=${arts_deleted} ($(numfmt --to=iec --suffix=B "$arts_bytes" 2>/dev/null || echo "${arts_bytes}B"))$([ "$runs_left" -gt 0 ] && echo " — left=${runs_left} (budget spent)")"
+  fi
+  STAT_RUNS=$((STAT_RUNS + runs_deleted))
+  STAT_ARTIFACTS=$((STAT_ARTIFACTS + arts_deleted))
+  STAT_BYTES=$((STAT_BYTES + arts_bytes))
+  LEFT_RUNS=$((LEFT_RUNS + runs_left))
+done < "$REPO_LIST"
+
+log "done — $([ "$APPLY" -eq 1 ] && echo deleted || echo 'potentially removable'): runs=${STAT_RUNS} artifacts=${STAT_ARTIFACTS} bytes=$(numfmt --to=iec --suffix=B "$STAT_BYTES" 2>/dev/null || echo "${STAT_BYTES}B") (artifact bytes; log bytes are not exposed by the API)"
+log "delete calls used: ${DELETES}/${MAX_DELETES}$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_ARTIFACTS" -gt 0 ] && echo " — ${LEFT_ARTIFACTS} artifacts likewise")"
+
+if [ "$RED" -eq 1 ]; then
+  log "RESULT: RED — API errors occurred (see the ERROR lines above)"
+  exit 1
+fi
+if [ "$APPLY" -eq 0 ]; then
+  log "dry run: nothing deleted. Use --apply to actually do this."
+fi

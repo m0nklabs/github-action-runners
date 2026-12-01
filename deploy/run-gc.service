@@ -1,0 +1,13 @@
+[Unit]
+Description=Opruiming van afgeronde GitHub Actions-runs en artifacts
+Documentation=https://github.com/m0nklabs/github-action-runners
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Praat met de GitHub-API; geen root nodig en geen toegang tot de runner-mappen.
+ExecStart=/home/flip/github-action-runners/bin/run-gc.sh --apply
+Nice=10
+IOSchedulingClass=idle
+# Een pass is begrensd op 1500 deletes; ruim de tijd, maar nooit eindeloos.
+TimeoutStartSec=30min

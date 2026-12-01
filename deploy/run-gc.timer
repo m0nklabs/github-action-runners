@@ -1,0 +1,16 @@
+[Unit]
+Description=Nachtelijke opruiming van afgeronde GitHub Actions-runs en artifacts
+
+[Timer]
+# 05:07 UTC, dus ná de runner-GC-pass (04:17) en ná de maandelijkse
+# tool-cache-pass (00:48): de API-arbeid valt nooit samen met een druk
+# nachtelijk CI-venster, en de twee opruimers concurreren niet.
+OnCalendar=*-*-* 05:07:00
+RandomizedDelaySec=30min
+# Persistent=false: een gemiste pass wordt niet ingehaald. Opruimen is nooit
+# urgent, en een oude timer mag niet midden in de werkdag afvuren.
+Persistent=false
+Unit=run-gc.service
+
+[Install]
+WantedBy=timers.target
