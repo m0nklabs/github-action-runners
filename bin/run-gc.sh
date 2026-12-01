@@ -68,11 +68,12 @@
 # a 403. The backlog shrinks over several nights; repos are handled in listing
 # order (use --repo to target specific ones).
 #
-# Each delete now costs up to three calls — a status revalidation, an artifact
-# inventory check before the run delete, and the delete itself — so the default
-# budget is 1000 rather than 1500: 3 x 1000 plus the listing stays inside the
-# hourly allowance with room to spare. Exact accounting costs calls, and the
-# honest way to pay for it is a smaller pass, not a pass that trips the limit.
+# A run delete now costs up to four calls: status, artifact inventory, a final
+# status check, and the delete itself (an artifact delete costs two: status and
+# delete). Hence the default budget of 1000 deletes: 4 x 1000 plus the listing
+# stays inside the hourly allowance with room to spare. Exact accounting costs
+# calls, and the honest way to pay for it is a smaller pass, not a pass that
+# trips the limit.
 #
 # BYTES: artifacts expose size_in_bytes and those are summed exactly. The API
 # exposes no log size for a run, so runs are reported as counts only — no
@@ -595,9 +596,38 @@ while IFS= read -r repo; do
       break
     fi
     CHECK_CALLS=$((CHECK_CALLS + 1))
-    left_arts=$(gh api "/repos/${repo}/actions/runs/${rid}/artifacts?per_page=1" --jq '.total_count' 2>/dev/null || true)
-    if [ "${left_arts:-1}" != "0" ]; then
-      log "  skip: run ${rid} still owns ${left_arts:-unknown} artifact(s) this pass did not inventory; deferred"
+    if ! left_raw=$(gh api "/repos/${repo}/actions/runs/${rid}/artifacts?per_page=1" 2>&1); then
+      case "$left_raw" in
+        # Gone between the two calls: nothing left to count, nothing to delete.
+        *"HTTP 404"*|*"Not Found"*)
+          log "  skip: run ${rid} vanished before its delete"
+          continue ;;
+      esac
+      # Anything else (403, 5xx, network) means the count is unknown. Deferring is
+      # right, but it is also a failed API call and must not leave the pass green.
+      log "  ERROR: could not inventory artifacts of run ${rid}: $(printf '%s' "$left_raw" | head -1)"
+      RED=1
+      deferred=$((deferred + 1))
+      continue
+    fi
+    left_arts=$(printf '%s' "$left_raw" | jq -r '.total_count // ""' 2>/dev/null || true)
+    case "$left_arts" in
+      ''|*[!0-9]*)
+        log "  ERROR: unreadable artifact count for run ${rid}"
+        RED=1
+        deferred=$((deferred + 1))
+        continue ;;
+    esac
+    if [ "$left_arts" != "0" ]; then
+      log "  skip: run ${rid} still owns ${left_arts} artifact(s) this pass did not inventory; deferred"
+      deferred=$((deferred + 1))
+      continue
+    fi
+
+    # Last gate: a rerun that started during the artifact deletes may not have
+    # uploaded anything yet (so the inventory above reads 0) and would be deleted
+    # while active. Never lean on GitHub to reject that.
+    if ! run_still_completed "$repo" "$rid"; then
       deferred=$((deferred + 1))
       continue
     fi
