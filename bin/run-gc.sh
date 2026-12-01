@@ -107,23 +107,31 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-for pair in "days:$DAYS" "keep-last:$KEEP_LAST" "max-deletes:$MAX_DELETES"; do
-  case "${pair#*:}" in
-    ''|*[!0-9]*) echo "--${pair%%:*} must be a non-negative integer" >&2; exit 2 ;;
+# Validate and normalize a numeric setting. Leading zeros are stripped as TEXT,
+# never with arithmetic: `08` would be read as octal, and an absurd value wraps to
+# 0 in bash arithmetic — which would silently disable a safety gate (`--keep-last
+# 18446744073709551616` becoming 0 deletes what the window should protect). An
+# explicit upper bound keeps every value inside both representations.
+# Sets SANITIZED instead of printing, so `exit` here is not swallowed by a subshell.
+SANITIZED=""
+sanitize_int() {  # sanitize_int <option name> <value> <max>
+  local name=$1 val=$2 max=$3
+  case "$val" in
+    ''|*[!0-9]*) echo "${name} must be a non-negative integer" >&2; exit 2 ;;
   esac
-done
+  while [ "${#val}" -gt 1 ] && [ "${val#0}" != "$val" ]; do val=${val#0}; done
+  if [ "${#val}" -gt 9 ] || [ "$val" -gt "$max" ]; then
+    echo "${name} is out of range (0..${max})" >&2; exit 2
+  fi
+  SANITIZED=$val
+}
+sanitize_int "--days" "$DAYS" 100000;            DAYS=$SANITIZED
+sanitize_int "--keep-last" "$KEEP_LAST" 1000000; KEEP_LAST=$SANITIZED
+sanitize_int "--max-deletes" "$MAX_DELETES" 1000000; MAX_DELETES=$SANITIZED
+sanitize_int "RUN_GC_MAX_PAGES" "$MAX_PAGES" 100000; MAX_PAGES=$SANITIZED
 # A zero page bound would skip every listing loop and report a clean pass having
 # inspected nothing.
-case "$MAX_PAGES" in
-  ''|*[!0-9]*) echo "RUN_GC_MAX_PAGES must be a positive integer" >&2; exit 2 ;;
-esac
 [ "$MAX_PAGES" -ge 1 ] || { echo "RUN_GC_MAX_PAGES must be >= 1" >&2; exit 2; }
-# Force base 10: `08` passes the digit check but arithmetic on it is read as
-# octal by bash and aborts with "value too great for base".
-DAYS=$((10#$DAYS))
-KEEP_LAST=$((10#$KEEP_LAST))
-MAX_DELETES=$((10#$MAX_DELETES))
-MAX_PAGES=$((10#$MAX_PAGES))
 
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "jq not found" >&2; exit 2; }
