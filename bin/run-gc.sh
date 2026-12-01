@@ -118,6 +118,12 @@ case "$MAX_PAGES" in
   ''|*[!0-9]*) echo "RUN_GC_MAX_PAGES must be a positive integer" >&2; exit 2 ;;
 esac
 [ "$MAX_PAGES" -ge 1 ] || { echo "RUN_GC_MAX_PAGES must be >= 1" >&2; exit 2; }
+# Force base 10: `08` passes the digit check but arithmetic on it is read as
+# octal by bash and aborts with "value too great for base".
+DAYS=$((10#$DAYS))
+KEEP_LAST=$((10#$KEEP_LAST))
+MAX_DELETES=$((10#$MAX_DELETES))
+MAX_PAGES=$((10#$MAX_PAGES))
 
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "jq not found" >&2; exit 2; }
