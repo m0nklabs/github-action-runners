@@ -156,6 +156,7 @@ LEFT_ARTIFACTS=0
 PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
 CHECK_CALLS=0               # status revalidation calls (they count against the API budget too)
 declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> no (only negatives are cached)
+declare -A BLOCKED_RUNS     # run ids whose artifact delete failed: keep the run this pass
 
 # Candidate rule, shared by the paging loop (to know when it has collected
 # enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
@@ -533,8 +534,13 @@ while IFS= read -r repo; do
         break
       fi
       # A failed delete (rc=2) reclaims nothing, so it must not reach the byte
-      # count: the yield would claim storage that is still there.
-      [ "$rc" -ne 0 ] && continue
+      # count: the yield would claim storage that is still there. Block the
+      # owning run as well — deleting it would cascade this artifact away and the
+      # totals would silently miss both the artifact and its bytes.
+      if [ "$rc" -ne 0 ]; then
+        BLOCKED_RUNS[$run_id]=1
+        continue
+      fi
       arts_deleted=$((arts_deleted + 1))
     else
       arts_deleted=$((arts_deleted + 1))
@@ -551,6 +557,11 @@ while IFS= read -r repo; do
     if [ "$APPLY" -eq 1 ] && [ "$DELETES" -ge "$MAX_DELETES" ]; then
       runs_left=$((cand_count - runs_deleted))
       break
+    fi
+    if [ "${BLOCKED_RUNS[$rid]:-}" = "1" ]; then
+      log "  skip: run ${rid} kept because its artifact delete failed (cascade would bypass the accounting)"
+      runs_left=$((runs_left + 1))
+      continue
     fi
     run_still_completed "$repo" "$rid" || continue
     if [ "$APPLY" -eq 1 ]; then
