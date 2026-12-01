@@ -112,6 +112,12 @@ for pair in "days:$DAYS" "keep-last:$KEEP_LAST" "max-deletes:$MAX_DELETES"; do
     ''|*[!0-9]*) echo "--${pair%%:*} must be a non-negative integer" >&2; exit 2 ;;
   esac
 done
+# A zero page bound would skip every listing loop and report a clean pass having
+# inspected nothing.
+case "$MAX_PAGES" in
+  ''|*[!0-9]*) echo "RUN_GC_MAX_PAGES must be a positive integer" >&2; exit 2 ;;
+esac
+[ "$MAX_PAGES" -ge 1 ] || { echo "RUN_GC_MAX_PAGES must be >= 1" >&2; exit 2; }
 
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "jq not found" >&2; exit 2; }
@@ -134,6 +140,8 @@ STAT_BYTES=0
 LEFT_RUNS=0                 # candidates the budget did not reach
 LEFT_ARTIFACTS=0
 PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
+CHECK_CALLS=0               # status revalidation calls (they count against the API budget too)
+declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> yes|no
 
 # Candidate rule, shared by the paging loop (to know when it has collected
 # enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
@@ -155,6 +163,37 @@ compute_candidates() {
     }
   ' "$RUNS_TSV"
   wc -l < "$CAND_IDS" | tr -d ' '
+}
+
+# Fresh status check, cached per run. Enumeration and deletion are separate API
+# calls, so a candidate can be re-run in between: its id stays in the candidate
+# set while its status becomes queued/in_progress. Deleting such a run's artifacts
+# would destroy uploads from the attempt running right now, and deleting the run
+# itself would either fail or kill work in flight. Revalidate immediately before
+# each touch and skip anything that is no longer `completed`.
+run_still_completed() {  # run_still_completed <repo> <run id>
+  # Declared one per line: `local a=$1 b=$a` expands every argument BEFORE
+  # assigning any of them, so b would read the caller's global instead of $1.
+  local repo=$1
+  local rid=$2
+  local key="${repo}/${rid}"
+  local st
+  case "${RUN_DONE_CACHE[$key]:-}" in
+    yes) return 0 ;;
+    no)  return 1 ;;
+  esac
+  CHECK_CALLS=$((CHECK_CALLS + 1))
+  st=$(gh api "/repos/${repo}/actions/runs/${rid}" --jq '.status' 2>/dev/null || true)
+  if [ "$st" = "completed" ]; then
+    RUN_DONE_CACHE[$key]=yes
+    return 0
+  fi
+  RUN_DONE_CACHE[$key]=no
+  case "$st" in
+    ""|"{"*) log "  skip: run ${rid} is gone or unreadable, not completed" ;;
+    *)       log "  skip: run ${rid} is now '${st}', not completed" ;;
+  esac
+  return 1
 }
 
 # One delete, with budget enforcement. 404 means already gone (idempotent, not
@@ -192,10 +231,18 @@ check_workflow_scope() {
     log "ERROR: could not read token scopes: $(printf '%s' "$headers" | head -1)"
     return 1
   fi
-  scopes=$(printf '%s' "$headers" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes:[[:space:]]*//p' | head -1)
-  if [ -z "$scopes" ]; then
-    log "NOTE: token exposes no scope header (fine-grained token?); the workflow scope is assumed"
+  # An absent header means a fine-grained token (no scope model to read); an
+  # EMPTY header means a classic token that carries no scopes at all. Those are
+  # not the same thing and only the first one may be waved through.
+  if ! printf '%s' "$headers" | grep -qi '^x-oauth-scopes:'; then
+    log "NOTE: token exposes no X-OAuth-Scopes header (fine-grained token?); the workflow scope is assumed"
     return 0
+  fi
+  scopes=$(printf '%s' "$headers" | grep -i '^x-oauth-scopes:' | head -1 \
+    | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
+  if [ -z "$scopes" ]; then
+    log "ERROR: the token reports no scopes at all (empty X-OAuth-Scopes); it cannot delete runs"
+    return 1
   fi
   case ",$(printf '%s' "$scopes" | tr -d ' ')," in
     *",workflow,"*) return 0 ;;
@@ -253,10 +300,17 @@ else
     # /users/<name>/repos lists PUBLIC repos only; private ones would be silently
     # dropped from the scope the operator asked for. /user/repos sees everything
     # the token may access, so filter it down to the permitted personal owner.
-    if ! gh api "/user/repos?affiliation=owner&per_page=100" --paginate \
+    if ! gh api "/user/repos?affiliation=owner,collaborator,organization_member&per_page=100" --paginate \
       --jq ".[] | select(.archived|not) | select(.owner.login == \"${PERSONAL}\") | .full_name" \
       > "$TMP/personal-repos.txt" 2>"$TMP/personal-repos.err"; then
       log "ERROR: could not list the repos of ${PERSONAL}: $(head -n 1 "$TMP/personal-repos.err" 2>/dev/null)"
+      log "RESULT: RED — refusing to run on a partial repository list"
+      exit 1
+    fi
+    # An empty personal list means the requested scope silently vanished; that is
+    # an error, not an empty result.
+    if [ ! -s "$TMP/personal-repos.txt" ]; then
+      log "ERROR: --personal was requested but no repositories of ${PERSONAL} resolved; refusing to drop that scope silently"
       log "RESULT: RED — refusing to run on a partial repository list"
       exit 1
     fi
@@ -429,6 +483,7 @@ while IFS= read -r repo; do
   art_left=0
   while IFS=$'\t' read -r aid run_id abytes aname; do
     [ -n "$aid" ] || continue
+    run_still_completed "$repo" "$run_id" || continue
     if [ "$APPLY" -eq 1 ]; then
       rc=0
       try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
@@ -449,6 +504,7 @@ while IFS= read -r repo; do
   runs_left=0
   while IFS=$'\t' read -r rid rcreated; do
     [ -n "$rid" ] || continue
+    run_still_completed "$repo" "$rid" || continue
     if [ "$APPLY" -eq 1 ]; then
       rc=0
       try_delete "/repos/${repo}/actions/runs/${rid}" "run ${rid} (${rcreated})" || rc=$?
@@ -472,7 +528,7 @@ while IFS= read -r repo; do
 done < "$REPO_LIST"
 
 log "done — $([ "$APPLY" -eq 1 ] && echo deleted || echo 'potentially removable'): runs=${STAT_RUNS} artifacts=${STAT_ARTIFACTS} bytes=$(numfmt --to=iec --suffix=B "$STAT_BYTES" 2>/dev/null || echo "${STAT_BYTES}B") (artifact bytes; log bytes are not exposed by the API)"
-log "delete calls used: ${DELETES}/${MAX_DELETES}$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_ARTIFACTS" -gt 0 ] && echo " — ${LEFT_ARTIFACTS} artifacts likewise")"
+log "API calls: ${DELETES}/${MAX_DELETES} delete calls used, ${CHECK_CALLS} status revalidations$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_ARTIFACTS" -gt 0 ] && echo " — ${LEFT_ARTIFACTS} artifacts likewise")"
 
 [ "$PARTIAL_REPOS" -gt 0 ] && log "PARTIAL PASS: ${PARTIAL_REPOS} repo(s) were only inspected up to ${MAX_PAGES} pages; their remaining history waits for the next pass"
 

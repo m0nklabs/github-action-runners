@@ -47,7 +47,9 @@ mkdir -p "${UNIT_DIR}"
 # The path is escaped for the sed *replacement* (where `&` and `\` are special)
 # and quoted for systemd, so a checkout path with spaces or `&` still yields a
 # valid ExecStart instead of an unparseable unit.
-escaped=$(printf '%s' "${BASE_DIR}" | sed -e 's/[\\&|]/\\&/g')
+# Two escapes, in this order: systemd expands %-specifiers even inside quotes (so
+# `%` must become `%%`), then sed treats & and \ as special in the replacement.
+escaped=$(printf '%s' "${BASE_DIR}" | sed -e 's/%/%%/g' -e 's/[\\&|]/\\&/g')
 sed "s|^ExecStart=.*|ExecStart=\"${escaped}/bin/run-gc.sh\" --apply|" \
   "${BASE_DIR}/deploy/run-gc.service" > "${UNIT_DIR}/run-gc.service"
 install -m 0644 "${BASE_DIR}/deploy/run-gc.timer" "${UNIT_DIR}/run-gc.timer"
