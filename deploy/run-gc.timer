@@ -1,5 +1,5 @@
 [Unit]
-Description=Nachtelijke opruiming van afgeronde GitHub Actions-runs en artifacts
+Description=Nachtelijke rapportage over GitHub Actions-runs en artifacts
 
 [Timer]
 # 05:07 UTC, stated explicitly: a bare OnCalendar is LOCAL time, so on a
@@ -8,6 +8,10 @@ Description=Nachtelijke opruiming van afgeronde GitHub Actions-runs en artifacts
 # the runner-GC pass (04:17) and the monthly tool-cache pass (00:48), so the API
 # work never coincides with a busy nightly CI window and the two cleaners do not
 # compete.
+#
+# This unit REPORTS; it does not delete (see run-gc.service). The nightly journal
+# line is the periodic signal the operator asked for, while the actual deletion
+# stays a deliberate act.
 OnCalendar=*-*-* 05:07:00 UTC
 RandomizedDelaySec=30min
 # Persistent=false: een gemiste pass wordt niet ingehaald. Opruimen is nooit

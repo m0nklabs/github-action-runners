@@ -513,7 +513,7 @@ bin/run-gc.sh --days 30 --keep-last 5  # stricter
 
 | Class | What | Safe because |
 |---|---|---|
-| artifacts | every artifact **of a run that is being deleted**, whatever its own timestamp | eligibility comes from the owning run, not from artifact age: a re-run can attach fresh artifacts to an old run and deleting that run destroys them anyway. Artifacts of a kept run stay with it, so keep-last protects the whole history; artifacts whose run no longer resolves are left to GitHub |
+| artifacts | every artifact **of a run that is being deleted**, whatever its own timestamp | eligibility comes from the owning run, not from artifact age: a re-run can attach fresh artifacts to an old run and deleting that run destroys them anyway. A run's artifacts are deleted immediately before that run, so a rerun cannot attach anything unknown in between. Artifacts of a kept run stay with it, so keep-last protects the whole history; artifacts whose run no longer resolves are left to GitHub |
 | runs | `completed` runs before the cutoff, beyond the newest 20 per workflow | two independent gates: a run must be old **and** outside its workflow's keep-last window; `queued`/`in_progress`/`waiting`/`requested` are never touched |
 
 **The keep-last gate is per workflow, not per repo.** It keeps the newest 20 runs
@@ -572,12 +572,18 @@ floor rather than a total — it prints a `NOTE` line when that happens. Raise
 **Bytes:** artifact sizes are summed exactly. The API exposes no log size for a
 run, so runs are reported as counts only — no invented bytes.
 
-**Periodic:** `deploy/install-run-gc-timer.sh` installs `run-gc.timer`, a
-systemd **user** timer (nightly `OnCalendar=*-*-* 05:07:00 UTC`, 30-minute
-spread, `Persistent=false`), deliberately after the 04:17 runner pass and the
-monthly tool-cache pass. The timezone is stated explicitly because a bare
-`OnCalendar` is *local* time — on a non-UTC host the pass would drift ahead of
-the runner GC. `--uninstall` removes it again.
+**Periodic — reporting only, never deleting.** `deploy/install-run-gc-timer.sh`
+installs `run-gc.timer`, a systemd **user** timer (nightly
+`OnCalendar=*-*-* 05:07:00 UTC`, 30-minute spread, `Persistent=false`),
+deliberately after the 04:17 runner pass and the monthly tool-cache pass. The
+timezone is stated explicitly because a bare `OnCalendar` is *local* time — on a
+non-UTC host the pass would drift ahead of the runner GC. `--uninstall` removes it.
+
+The unit runs the script **without `--apply`**: every night it writes what it
+would remove to the journal, and nothing is deleted. Deleting stays one
+deliberate act (`--apply`) by whoever reads that line — the run history of
+repositories is not something to throw away unattended, however conservative the
+gates are.
 
 ```bash
 ./deploy/install-run-gc-timer.sh

@@ -47,6 +47,11 @@ architectuur.
    komt niet aan runners, services of bestanden op deze host, en het gaat
    nooit buiten de eigen org (geen forks van derden). Dry run is default;
    `--apply` is de enige manier om het echt te laten verwijderen.
+   **Die uitzondering geldt voor de rapportage, niet voor het verwijderen:** de
+   timer draait bewust zonder `--apply` en schrijft alleen wat er weg *zou*
+   kunnen. Verwijderen blijft een bewuste `--apply` door de operator of door een
+   agent die de uitvoer leest — run-historie van projecten gooi je niet
+   onbeheerd weg, hoe conservatief de poorten ook staan.
 6. **Generieke workflows taal-specifiek, geen wildgroei per project.** CI-kern
    en SAST horen in de centrale reusable workflows (`.github/workflows/*.yml`:
    `python-ci`, `frontend-ci`, `go-ci`, `rust-ci`, `c-cpp-ci`, `csharp-ci`,

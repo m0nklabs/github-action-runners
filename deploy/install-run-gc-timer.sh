@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# install-run-gc-timer.sh — install the nightly GitHub-side cleanup (completed
-# workflow runs and their artifacts) as a systemd USER timer.
+# install-run-gc-timer.sh — install the nightly GitHub-side REPORT as a systemd
+# USER timer. It reports what could be cleaned up; it never deletes. Deletion
+# stays an explicit --apply by an operator or an agent that reads the output.
 #
 # Why user scope: `gh` is authenticated in the user scope, the script only talks
 # to the GitHub API and touches no root-owned path. Linger is enabled on this
@@ -54,7 +55,7 @@ mkdir -p "${UNIT_DIR}"
 escaped=$(printf '%s' "${BASE_DIR}" \
   | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' \
   | sed -e 's/[\\&|]/\\&/g')
-sed "s|^ExecStart=.*|ExecStart=\"${escaped}/bin/run-gc.sh\" --apply|" \
+sed "s|^ExecStart=.*|ExecStart=\"${escaped}/bin/run-gc.sh\"|" \
   "${BASE_DIR}/deploy/run-gc.service" > "${UNIT_DIR}/run-gc.service"
 install -m 0644 "${BASE_DIR}/deploy/run-gc.timer" "${UNIT_DIR}/run-gc.timer"
 
@@ -64,7 +65,8 @@ chmod +x "${BASE_DIR}/bin/run-gc.sh"
 systemctl --user daemon-reload
 systemctl --user enable --now run-gc.timer
 
-echo "Installed. Next runs:"
+echo "Installed (report-only: the timer never deletes). Next runs:"
 systemctl --user list-timers 'run-gc*.timer' --no-pager 2>/dev/null | head -5 || true
-echo "Dry-run once:   ${BASE_DIR}/bin/run-gc.sh"
-echo "Apply for real: ${BASE_DIR}/bin/run-gc.sh --apply"
+echo "Report now:  ${BASE_DIR}/bin/run-gc.sh"
+echo "Log:         journalctl --user -u run-gc.service -n 40 --no-pager"
+echo "Deleting is a separate, deliberate act: ${BASE_DIR}/bin/run-gc.sh --apply"

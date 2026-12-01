@@ -1,13 +1,16 @@
 [Unit]
-Description=Opruiming van afgeronde GitHub Actions-runs en artifacts
+Description=Rapportage: wat zou de GitHub-zijde van de runners opruimen
 Documentation=https://github.com/m0nklabs/github-action-runners
 After=network-online.target
 
 [Service]
 Type=oneshot
-# Praat met de GitHub-API; geen root nodig en geen toegang tot de runner-mappen.
-ExecStart=/home/flip/github-action-runners/bin/run-gc.sh --apply
+# BEWUST ZONDER --apply. Deze timer rapporteert alleen; verwijderen gebeurt met
+# een expliciete --apply door de operator of door een agent die de uitvoer leest
+# en de knoop doorhakt. Onbeheerd verwijderen van andermans run-historie is geen
+# goede ruil, hoe conservatief de poorten ook staan.
+ExecStart="/home/flip/github-action-runners/bin/run-gc.sh"
 Nice=10
 IOSchedulingClass=idle
-# Een pass is begrensd op 1500 deletes; ruim de tijd, maar nooit eindeloos.
+# Alleen lezen en pagineren; ruim de tijd, maar nooit eindeloos.
 TimeoutStartSec=30min

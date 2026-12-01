@@ -29,6 +29,10 @@
 #      artifacts were still listed and already had workflow_run.id nulled, and
 #      they cleared minutes later). Explicit deletes keep the byte accounting
 #      truthful and the pass resumable.
+#      A run's artifacts and the run itself are deleted back to back, per run: the
+#      window in which a rerun could attach artifacts this pass never inventoried
+#      is then one API round-trip instead of a whole repo-wide pass, and it costs
+#      no extra call.
 #   4. Every delete is idempotent: 404 means it is already gone, not an error.
 #   5. No silent degradation. If a repo's run listing fails, that whole repo is
 #      skipped (never delete on a half picture) and the outcome is red with the
@@ -152,11 +156,11 @@ STAT_RUNS=0
 STAT_ARTIFACTS=0
 STAT_BYTES=0
 LEFT_RUNS=0                 # candidates the budget did not reach
-LEFT_ARTIFACTS=0
+LEFT_DEFERRED=0            # runs kept back because an artifact delete failed
 PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
 CHECK_CALLS=0               # status revalidation calls (they count against the API budget too)
 declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> no (only negatives are cached)
-declare -A BLOCKED_RUNS     # run ids whose artifact delete failed: keep the run this pass
+declare -A ART_OF_RUN       # "<run id>" -> its eligible artifacts, deleted right before it
 
 # Candidate rule, shared by the paging loop (to know when it has collected
 # enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
@@ -514,68 +518,69 @@ while IFS= read -r repo; do
     ($2 in eligible)
   ' "$TMP/cand-ids.txt" "$ARTS_TSV" > "$ARTS_ELIGIBLE"
 
-  arts_deleted=0
-  arts_bytes=0
-  art_left=0
-  art_total=$(wc -l < "$ARTS_ELIGIBLE" | tr -d ' ')
+  # Map run -> its eligible artifacts, so a run's artifacts are deleted
+  # immediately before that run instead of in a separate repo-wide pass. The
+  # window in which a rerun could attach artifacts the inventory does not know
+  # about shrinks from minutes to one API round-trip, and it costs no extra call.
+  ART_OF_RUN=()
   while IFS=$'\t' read -r aid run_id abytes aname; do
     [ -n "$aid" ] || continue
-    # Never pay a status call for a delete the budget will refuse.
-    if [ "$APPLY" -eq 1 ] && [ "$DELETES" -ge "$MAX_DELETES" ]; then
-      art_left=$((art_total - arts_deleted))
-      break
-    fi
-    run_still_completed "$repo" "$run_id" || continue
-    if [ "$APPLY" -eq 1 ]; then
-      rc=0
-      try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
-      if [ "$rc" -eq 1 ]; then
-        art_left=$((art_left + art_total - arts_deleted))
-        break
-      fi
-      # A failed delete (rc=2) reclaims nothing, so it must not reach the byte
-      # count: the yield would claim storage that is still there. Block the
-      # owning run as well — deleting it would cascade this artifact away and the
-      # totals would silently miss both the artifact and its bytes.
-      if [ "$rc" -ne 0 ]; then
-        BLOCKED_RUNS[$run_id]=1
-        continue
-      fi
-      arts_deleted=$((arts_deleted + 1))
-    else
-      arts_deleted=$((arts_deleted + 1))
-    fi
-    arts_bytes=$((arts_bytes + ${abytes:-0}))
+    ART_OF_RUN[$run_id]+="${aid}"$'\t'"${abytes:-0}"$'\t'"${aname}"$'\n'
   done < "$ARTS_ELIGIBLE"
-  LEFT_ARTIFACTS=$((LEFT_ARTIFACTS + art_left))
 
-  # 4. The runs themselves (logs plus any remaining artifacts go with them).
   runs_deleted=0
   runs_left=0
+  arts_deleted=0
+  arts_bytes=0
+  deferred=0
   while IFS=$'\t' read -r rid rcreated; do
     [ -n "$rid" ] || continue
     if [ "$APPLY" -eq 1 ] && [ "$DELETES" -ge "$MAX_DELETES" ]; then
       runs_left=$((cand_count - runs_deleted))
       break
     fi
-    if [ "${BLOCKED_RUNS[$rid]:-}" = "1" ]; then
-      log "  skip: run ${rid} kept because its artifact delete failed (cascade would bypass the accounting)"
-      runs_left=$((runs_left + 1))
+    run_still_completed "$repo" "$rid" || continue
+
+    if [ "$APPLY" -eq 0 ]; then
+      runs_deleted=$((runs_deleted + 1))
+      while IFS=$'\t' read -r aid abytes aname; do
+        [ -n "$aid" ] || continue
+        arts_deleted=$((arts_deleted + 1))
+        arts_bytes=$((arts_bytes + ${abytes:-0}))
+      done <<< "${ART_OF_RUN[$rid]:-}"
       continue
     fi
-    run_still_completed "$repo" "$rid" || continue
-    if [ "$APPLY" -eq 1 ]; then
+
+    # Artifacts of THIS run first, then the run itself.
+    abort=0
+    while IFS=$'\t' read -r aid abytes aname; do
+      [ -n "$aid" ] || continue
+      # Never pay for a delete the budget will refuse.
+      if [ "$DELETES" -ge "$MAX_DELETES" ]; then abort=1; break; fi
       rc=0
-      try_delete "/repos/${repo}/actions/runs/${rid}" "run ${rid} (${rcreated})" || rc=$?
-      if [ "$rc" -eq 1 ]; then
-        runs_left=$((cand_count - runs_deleted))
-        break
-      fi
-      [ "$rc" -eq 0 ] && runs_deleted=$((runs_deleted + 1))
-    else
-      runs_deleted=$((runs_deleted + 1))
+      try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
+      # rc=1 is the budget, rc=2 a real failure. Either way this run must not be
+      # deleted: its cascade would remove an artifact that never reached the
+      # accounting, which is exactly what the totals must not do.
+      [ "$rc" -ne 0 ] && { abort=1; break; }
+      arts_deleted=$((arts_deleted + 1))
+      arts_bytes=$((arts_bytes + ${abytes:-0}))
+    done <<< "${ART_OF_RUN[$rid]:-}"
+
+    if [ "$abort" -eq 1 ]; then
+      deferred=$((deferred + 1))
+      continue
     fi
+
+    rc=0
+    try_delete "/repos/${repo}/actions/runs/${rid}" "run ${rid} (${rcreated})" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+      runs_left=$((cand_count - runs_deleted))
+      break
+    fi
+    [ "$rc" -eq 0 ] && runs_deleted=$((runs_deleted + 1))
   done < "$CAND_IDS"
+  LEFT_DEFERRED=$((LEFT_DEFERRED + deferred))
 
   if [ "$runs_deleted" -gt 0 ] || [ "$arts_deleted" -gt 0 ]; then
     log "${repo}: $([ "$APPLY" -eq 1 ] && echo deleted || echo 'would delete') — runs=${runs_deleted} artifacts=${arts_deleted} ($(numfmt --to=iec --suffix=B "$arts_bytes" 2>/dev/null || echo "${arts_bytes}B"))$([ "$runs_left" -gt 0 ] && echo " — left=${runs_left} (budget spent)")"
@@ -587,7 +592,7 @@ while IFS= read -r repo; do
 done < "$REPO_LIST"
 
 log "done — $([ "$APPLY" -eq 1 ] && echo deleted || echo 'potentially removable'): runs=${STAT_RUNS} artifacts=${STAT_ARTIFACTS} bytes=$(numfmt --to=iec --suffix=B "$STAT_BYTES" 2>/dev/null || echo "${STAT_BYTES}B") (artifact bytes; log bytes are not exposed by the API)"
-log "API calls: ${DELETES}/${MAX_DELETES} delete calls used, ${CHECK_CALLS} status revalidations$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_ARTIFACTS" -gt 0 ] && echo " — ${LEFT_ARTIFACTS} artifacts likewise")"
+log "API calls: ${DELETES}/${MAX_DELETES} delete calls used, ${CHECK_CALLS} status revalidations$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_DEFERRED" -gt 0 ] && echo " — ${LEFT_DEFERRED} runs kept back by an artifact failure")"
 
 [ "$PARTIAL_REPOS" -gt 0 ] && log "PARTIAL PASS: ${PARTIAL_REPOS} repo(s) were only inspected up to ${MAX_PAGES} pages; their remaining history waits for the next pass"
 
