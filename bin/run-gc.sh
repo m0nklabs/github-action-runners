@@ -141,7 +141,7 @@ LEFT_RUNS=0                 # candidates the budget did not reach
 LEFT_ARTIFACTS=0
 PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
 CHECK_CALLS=0               # status revalidation calls (they count against the API budget too)
-declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> yes|no
+declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> no (only negatives are cached)
 
 # Candidate rule, shared by the paging loop (to know when it has collected
 # enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
@@ -178,10 +178,15 @@ run_still_completed() {  # run_still_completed <repo> <run id>
   local rid=$2
   local key="${repo}/${rid}"
   local st
-  case "${RUN_DONE_CACHE[$key]:-}" in
-    yes) return 0 ;;
-    no)  return 1 ;;
-  esac
+  # Revalidation exists to protect a DELETE. A dry run deletes nothing, so paying
+  # one API call per candidate (thousands across the org) would be pure waste.
+  [ "$APPLY" -eq 1 ] || return 0
+  # Only NEGATIVE results are cached. A run we skipped cannot become deletable
+  # within this pass, so re-polling it per artifact would just burn calls. A run
+  # we are about to delete can be re-run at ANY moment though, so every positive
+  # decision is re-fetched: caching `yes` would let a rerun that starts between
+  # two artifact deletions slip through on the stale value.
+  [ "${RUN_DONE_CACHE[$key]:-}" = "no" ] && return 1
   CHECK_CALLS=$((CHECK_CALLS + 1))
   local raw
   if ! raw=$(gh api "/repos/${repo}/actions/runs/${rid}" 2>&1); then
@@ -202,7 +207,6 @@ run_still_completed() {  # run_still_completed <repo> <run id>
   fi
   st=$(printf '%s' "$raw" | jq -r '.status // ""' 2>/dev/null || true)
   if [ "$st" = "completed" ]; then
-    RUN_DONE_CACHE[$key]=yes
     return 0
   fi
   RUN_DONE_CACHE[$key]=no
