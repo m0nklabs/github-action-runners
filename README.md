@@ -491,6 +491,70 @@ toolchain is slower (re-download); the disk wins whatever was stale. The 14-day
 threshold keeps anything recently used out of scope, and the busy gate keeps
 running jobs out of scope entirely.
 
+### Garbage collection on the GitHub side (`bin/run-gc.sh`)
+
+`bin/runner-gc.sh` keeps this host clean; it does nothing about the GitHub side.
+Completed workflow runs carry logs, artifacts carry blob storage, both count
+toward the org quota and both slow down every `/actions` listing.
+
+Measured 2026-12-01 across the 40 non-archived `m0nklabs` repos: **≥14 239 runs
+older than 14 days** and **2 645 artifacts**. That run count is a lower bound —
+the per-repo total for a *filtered* listing truncates at 2 500 (see below) and
+four repos sat exactly on that cap.
+
+```bash
+bin/run-gc.sh                          # dry run over the whole org
+bin/run-gc.sh --apply                  # actually clean up (bounded)
+bin/run-gc.sh --repo m0nklabs/oelala   # a single repo
+bin/run-gc.sh --days 30 --keep-last 5  # stricter
+```
+
+**What it removes, and why that is safe:**
+
+| Class | What | Safe because |
+|---|---|---|
+| artifacts | every artifact created before the cutoff | age threshold, default 14 days; deleted explicitly, one call each, `404` = already gone |
+| runs | `completed` runs before the cutoff, beyond the newest 20 per workflow | two independent gates: a run must be old **and** outside its workflow's keep-last window; `queued`/`in_progress`/`waiting`/`requested` are never touched |
+
+**The keep-last gate is per workflow, not per repo.** It keeps the newest 20 runs
+of *each* workflow, so a low-volume workflow never loses its whole history
+because a chatty one dominates the repo total.
+
+**Two API facts this is built around** (measured 2026-12-01):
+
+- A *filtered* listing (`/actions/runs?created=<date>`) silently truncates at
+  2 500: `total_count` reports 2500 and the page past it is empty, even for a
+  repo with 6 560 runs. The script therefore pages unfiltered, newest first, and
+  filters client-side.
+- Deleting a run removes its artifacts only asynchronously: seconds later they
+  are still listed, with `workflow_run.id` already nulled by the API. Artifacts
+  are therefore deleted first, on their own timestamp, instead of relying on
+  that cascade.
+
+**Bounded and resumable, on purpose.** Every delete is one core API call against
+a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`
+(default 1500) bounds a pass, the script reports how many candidates are left,
+and the next night continues where this one stopped. Repos are handled in
+listing order; use `--repo` to target a specific one.
+
+**Bytes:** artifact sizes are summed exactly. The API exposes no log size for a
+run, so runs are reported as counts only — no invented bytes.
+
+**Periodic:** `deploy/install-run-gc-timer.sh` installs `run-gc.timer`, a
+systemd **user** timer (nightly 05:07 UTC, 30-minute spread,
+`Persistent=false`), deliberately after the 04:17 runner pass and the monthly
+tool-cache pass. `--uninstall` removes it again.
+
+```bash
+./deploy/install-run-gc-timer.sh
+systemctl --user list-timers 'run-gc*.timer'
+./deploy/install-run-gc-timer.sh --uninstall
+```
+
+Measured on this repo on 2026-12-01: the dry run found 37 of 91 runs removable at
+the default thresholds, `--apply` deleted exactly those 37 (91 → 54), and a
+second pass found 0 — which is the idempotency check.
+
 ---
 
 ## Runner-update (naar een nieuwere actions/runner-versie)
