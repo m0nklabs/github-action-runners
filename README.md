@@ -544,11 +544,20 @@ later they are still listed, with `workflow_run.id` already nulled. That is why
 the artifacts of a doomed run are removed explicitly first, keeping the byte
 accounting truthful.
 
-**Failing closed.** An incomplete run or artifact listing, a pagination cap that
-is hit before the end of a list, or a repository discovery failure marks the
-pass red and skips that repository instead of deleting from a half picture — so
-a broken night is visible in the journal and in the unit's exit status, never a
-quiet success.
+**Failing closed.** A *failed* run or artifact listing, an artifact inventory
+that hits the page cap, or a repository discovery failure marks the pass red and
+skips that repository instead of deleting from a half picture — so a broken night
+is visible in the journal and in the unit's exit status, never a quiet success.
+
+A capped **run** list is handled differently, deliberately: it is a clean prefix
+of a newest-first sequence, so candidates found in it are genuinely eligible.
+Those are cleaned, the pass is labelled `PARTIAL`, and the next night continues
+from there. Failing closed instead would leave a >30k-run repository uncleaned
+and red every single night — an alarm that trains everyone to ignore alarms.
+
+The token's `workflow` scope is verified before any work starts, because listing
+runs succeeds without it: a missing scope would otherwise only appear as a `403`
+halfway through a pass.
 
 **Bounded and resumable, on purpose.** Every delete is one core API call against
 a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`

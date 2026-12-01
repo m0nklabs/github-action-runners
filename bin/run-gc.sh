@@ -32,7 +32,17 @@
 #   4. Every delete is idempotent: 404 means it is already gone, not an error.
 #   5. No silent degradation. If a repo's run listing fails, that whole repo is
 #      skipped (never delete on a half picture) and the outcome is red with the
-#      error line. A failed delete is red too.
+#      error line. A failed delete is red too. Hitting the page cap is treated
+#      differently on purpose, because the two cases are not the same thing:
+#        - a capped RUN list is a clean prefix of a newest-first sequence, so the
+#          eligible runs in it are genuinely eligible. Deleting them is safe, the
+#          pass is labelled PARTIAL and the next night continues. Failing closed
+#          here would mean a >30k-run repo is never cleaned and alarms red every
+#          night, which is worse than making progress.
+#        - a capped ARTIFACT list is an inventory that cannot account for what a
+#          run delete would cascade, so it fails the repo closed.
+#      The token's `workflow` scope is verified up front: listing works without
+#      it, so a missing scope would otherwise surface as a 403 mid-pass.
 #   6. Scope: m0nklabs repos only. --personal adds the m0nk111 repos. --repo
 #      limits to the given repo(s). No third-party forks. This is enforced as a
 #      hard gate over the whole resolved repo list (and over ORG/PERSONAL) before
@@ -122,6 +132,7 @@ STAT_ARTIFACTS=0
 STAT_BYTES=0
 LEFT_RUNS=0                 # candidates the budget did not reach
 LEFT_ARTIFACTS=0
+PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
 
 # Candidate rule, shared by the paging loop (to know when it has collected
 # enough) and the deletion pass: dedupe by run id, keep the newest KEEP_LAST per
@@ -228,8 +239,38 @@ if [ "$scope_bad" -eq 1 ]; then
   exit 2
 fi
 
+# The deletes need a `workflow` scoped token, but *listing* runs works without
+# it, so a missing scope would only surface as a 403 halfway through a pass.
+# Check it up front (the issue asks for exactly this). Fine-grained tokens expose
+# no scope header; then the check is skipped with a note instead of blocking.
+check_workflow_scope() {
+  local headers scopes
+  if ! headers=$(gh api -i /user 2>&1 | tr -d '\r'); then
+    log "WARNING: could not read token scopes; the workflow scope is unverified"
+    return 0
+  fi
+  scopes=$(printf '%s' "$headers" | sed -n 's/^[Xx]-[Oo][Aa]uth-[Ss]copes:[[:space:]]*//p' | head -1)
+  if [ -z "$scopes" ]; then
+    log "NOTE: token exposes no scope header (fine-grained token?); the workflow scope is assumed"
+    return 0
+  fi
+  case ",$(printf '%s' "$scopes" | tr -d ' ')," in
+    *",workflow,"*) return 0 ;;
+  esac
+  log "ERROR: token has no 'workflow' scope (has: ${scopes}); run and artifact deletions need it"
+  return 1
+}
+
 log "run-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), days=$DAYS, keep-last=$KEEP_LAST, max-deletes=$MAX_DELETES, repos=$REPO_COUNT)"
 log "cutoff: runs created before ${CUTOFF}"
+
+if ! check_workflow_scope; then
+  if [ "$APPLY" -eq 1 ]; then
+    log "RESULT: RED — refusing to run --apply without the workflow scope"
+    exit 2
+  fi
+  log "WARNING: dry run continues, but --apply would fail (add the workflow scope to the token)"
+fi
 
 while IFS= read -r repo; do
   [ -n "$repo" ] || continue
@@ -253,8 +294,6 @@ while IFS= read -r repo; do
   : > "$RUNS_TSV"
   page=1
   cand_so_far=0
-  crossed=0
-  stuck=0
   fetch_failed=0
   capped=0
   target_capped=0
@@ -274,16 +313,13 @@ while IFS= read -r repo; do
       fetch_failed=1
       break
     fi
-    IFS=$'\t' read -r n oldest page_old <<< "$meta" || true
+    IFS=$'\t' read -r n _oldest page_old <<< "$meta" || true
     n=${n:-0}; page_old=${page_old:-0}
     [ "$n" -gt 0 ] || break
 
     printf '%s' "$page_json" | jq -r \
       '.workflow_runs[] | [.id, .workflow_id, .created_at, .status] | @tsv' >> "$RUNS_TSV"
     # ISO-8601 UTC sorts lexicographically; everything after this page is older.
-    if [ -n "$oldest" ] && [[ "$oldest" < "$CUTOFF" ]]; then
-      crossed=1
-    fi
     if [ "$page_old" -gt 0 ]; then
       cand_so_far=$(compute_candidates)
     fi
@@ -291,20 +327,13 @@ while IFS= read -r repo; do
       target_capped=1
       break
     fi
-    # Past the cutoff with nothing eligible in sight: keep-last is protecting
-    # everything. Give it a few more pages, then stop instead of paging a whole
-    # repository for nothing.
-    if [ "$crossed" -eq 1 ] && [ "$cand_so_far" -eq 0 ]; then
-      stuck=$((stuck + 1))
-      if [ "$stuck" -ge 5 ]; then
-        log "${repo}: NOTE — stopped ${stuck} pages past the cutoff with no eligible candidate; keep-last protects everything in range"
-        break
-      fi
-    fi
     page=$((page + 1))
     [ "$page" -gt "$MAX_PAGES" ] && capped=1
   done
-  [ "$capped" -eq 1 ] && log "WARNING: ${repo} has more than $((MAX_PAGES * 100)) runs; the count was capped"
+  if [ "$capped" -eq 1 ]; then
+    PARTIAL_REPOS=$((PARTIAL_REPOS + 1))
+    log "PARTIAL: ${repo} exceeded ${MAX_PAGES} run pages ($((MAX_PAGES * 100)) runs); only that prefix was inspected, the rest waits for the next pass (raise RUN_GC_MAX_PAGES to see more)"
+  fi
 
   # A half listing is more dangerous than no listing: never delete based on an
   # incomplete picture — and a skipped repo is a failed pass, not a quiet one.
@@ -376,8 +405,12 @@ while IFS= read -r repo; do
   # Only artifacts whose run is in the candidate set; the rest belong to kept or
   # still-running runs and to GitHub's own cascade.
   cut -f1 "$CAND_IDS" | sort -u > "$TMP/cand-ids.txt"
+  # Deduplicate by artifact id: a concurrent upload can shift one across an
+  # offset-page boundary, and a second DELETE (404) would double-count its bytes
+  # and burn another budget slot.
   awk -F'\t' -v candfile="$TMP/cand-ids.txt" '
     FILENAME == candfile { eligible[$1] = 1; next }
+    { if (seen_art[$1]++) next }
     ($2 in eligible)
   ' "$TMP/cand-ids.txt" "$ARTS_TSV" > "$ARTS_ELIGIBLE"
 
@@ -390,7 +423,10 @@ while IFS= read -r repo; do
       rc=0
       try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
       if [ "$rc" -eq 1 ]; then art_left=$((art_left + 1)); continue; fi
-      [ "$rc" -eq 0 ] && arts_deleted=$((arts_deleted + 1))
+      # A failed delete (rc=2) reclaims nothing, so it must not reach the byte
+      # count: the yield would claim storage that is still there.
+      [ "$rc" -ne 0 ] && continue
+      arts_deleted=$((arts_deleted + 1))
     else
       arts_deleted=$((arts_deleted + 1))
     fi
@@ -427,6 +463,8 @@ done < "$REPO_LIST"
 
 log "done — $([ "$APPLY" -eq 1 ] && echo deleted || echo 'potentially removable'): runs=${STAT_RUNS} artifacts=${STAT_ARTIFACTS} bytes=$(numfmt --to=iec --suffix=B "$STAT_BYTES" 2>/dev/null || echo "${STAT_BYTES}B") (artifact bytes; log bytes are not exposed by the API)"
 log "delete calls used: ${DELETES}/${MAX_DELETES}$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_ARTIFACTS" -gt 0 ] && echo " — ${LEFT_ARTIFACTS} artifacts likewise")"
+
+[ "$PARTIAL_REPOS" -gt 0 ] && log "PARTIAL PASS: ${PARTIAL_REPOS} repo(s) were only inspected up to ${MAX_PAGES} pages; their remaining history waits for the next pass"
 
 if [ "$RED" -eq 1 ]; then
   log "RESULT: RED — API errors occurred (see the ERROR lines above)"

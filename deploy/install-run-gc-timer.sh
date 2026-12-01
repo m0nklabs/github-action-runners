@@ -44,7 +44,11 @@ fi
 mkdir -p "${UNIT_DIR}"
 # The unit is generated with the real BASE_DIR: a hard-coded ExecStart would
 # point at another checkout when installed from elsewhere.
-sed "s|^ExecStart=.*|ExecStart=${BASE_DIR}/bin/run-gc.sh --apply|" \
+# The path is escaped for the sed *replacement* (where `&` and `\` are special)
+# and quoted for systemd, so a checkout path with spaces or `&` still yields a
+# valid ExecStart instead of an unparseable unit.
+escaped=$(printf '%s' "${BASE_DIR}" | sed -e 's/[\\&|]/\\&/g')
+sed "s|^ExecStart=.*|ExecStart=\"${escaped}/bin/run-gc.sh\" --apply|" \
   "${BASE_DIR}/deploy/run-gc.service" > "${UNIT_DIR}/run-gc.service"
 install -m 0644 "${BASE_DIR}/deploy/run-gc.timer" "${UNIT_DIR}/run-gc.timer"
 
