@@ -62,11 +62,17 @@
 # client-side.
 #
 # RATE LIMIT NOTE: every delete is one core API call against a 5000/hour budget,
-# so a single pass can never clear 14k runs. --max-deletes (default 1500) bounds
+# so a single pass can never clear 14k runs. --max-deletes (default 1000) bounds
 # a pass and the script reports what is left for the next one. That is
 # deliberate: a bounded, resumable pass is safer than a run that dies halfway on
 # a 403. The backlog shrinks over several nights; repos are handled in listing
 # order (use --repo to target specific ones).
+#
+# Each delete now costs up to three calls — a status revalidation, an artifact
+# inventory check before the run delete, and the delete itself — so the default
+# budget is 1000 rather than 1500: 3 x 1000 plus the listing stays inside the
+# hourly allowance with room to spare. Exact accounting costs calls, and the
+# honest way to pay for it is a smaller pass, not a pass that trips the limit.
 #
 # BYTES: artifacts expose size_in_bytes and those are summed exactly. The API
 # exposes no log size for a run, so runs are reported as counts only — no
@@ -88,7 +94,7 @@ PERSONAL=${PERSONAL:-m0nk111}
 APPLY=0
 DAYS=${RUN_GC_DAYS:-14}
 KEEP_LAST=${RUN_GC_KEEP_LAST:-20}
-MAX_DELETES=${RUN_GC_MAX_DELETES:-1500}
+MAX_DELETES=${RUN_GC_MAX_DELETES:-1000}
 INCLUDE_PERSONAL=0
 MAX_PAGES=${RUN_GC_MAX_PAGES:-300}
 REPOS=()
@@ -156,7 +162,7 @@ STAT_RUNS=0
 STAT_ARTIFACTS=0
 STAT_BYTES=0
 LEFT_RUNS=0                 # candidates the budget did not reach
-LEFT_DEFERRED=0            # runs kept back because an artifact delete failed
+LEFT_DEFERRED=0            # runs deferred: stale status, failed artifact delete, or leftovers
 PARTIAL_REPOS=0             # repos whose run list was capped by MAX_PAGES
 CHECK_CALLS=0               # status revalidation calls (they count against the API budget too)
 declare -A RUN_DONE_CACHE   # "<repo>/<run id>" -> no (only negatives are cached)
@@ -552,22 +558,46 @@ while IFS= read -r repo; do
     fi
 
     # Artifacts of THIS run first, then the run itself.
-    abort=0
+    abort=""
     while IFS=$'\t' read -r aid abytes aname; do
       [ -n "$aid" ] || continue
       # Never pay for a delete the budget will refuse.
-      if [ "$DELETES" -ge "$MAX_DELETES" ]; then abort=1; break; fi
+      if [ "$DELETES" -ge "$MAX_DELETES" ]; then abort=budget; break; fi
+      # Revalidate before EACH artifact: with several artifacts on one run, a retry
+      # starting between two deletes would otherwise lose the rest of them.
+      if ! run_still_completed "$repo" "$rid"; then abort=stale; break; fi
       rc=0
       try_delete "/repos/${repo}/actions/artifacts/${aid}" "artifact ${aid} (${aname})" || rc=$?
       # rc=1 is the budget, rc=2 a real failure. Either way this run must not be
       # deleted: its cascade would remove an artifact that never reached the
       # accounting, which is exactly what the totals must not do.
-      [ "$rc" -ne 0 ] && { abort=1; break; }
+      if [ "$rc" -eq 1 ]; then abort=budget; break; fi
+      if [ "$rc" -ne 0 ]; then abort=fail; break; fi
       arts_deleted=$((arts_deleted + 1))
       arts_bytes=$((arts_bytes + ${abytes:-0}))
     done <<< "${ART_OF_RUN[$rid]:-}"
 
-    if [ "$abort" -eq 1 ]; then
+    # A spent budget is not a deferral: the tail simply waits for the next pass.
+    if [ "$abort" = budget ]; then
+      runs_left=$((cand_count - runs_deleted))
+      break
+    fi
+    if [ "$abort" = stale ] || [ "$abort" = fail ]; then
+      deferred=$((deferred + 1))
+      continue
+    fi
+
+    # Final guard before the run delete: if the run still owns artifacts we did not
+    # inventory (a rerun finished in between), defer it instead of letting the
+    # cascade destroy them unaccounted. This is the one call the accounting needs.
+    if [ "$DELETES" -ge "$MAX_DELETES" ]; then
+      runs_left=$((cand_count - runs_deleted))
+      break
+    fi
+    CHECK_CALLS=$((CHECK_CALLS + 1))
+    left_arts=$(gh api "/repos/${repo}/actions/runs/${rid}/artifacts?per_page=1" --jq '.total_count' 2>/dev/null || true)
+    if [ "${left_arts:-1}" != "0" ]; then
+      log "  skip: run ${rid} still owns ${left_arts:-unknown} artifact(s) this pass did not inventory; deferred"
       deferred=$((deferred + 1))
       continue
     fi
@@ -592,7 +622,7 @@ while IFS= read -r repo; do
 done < "$REPO_LIST"
 
 log "done — $([ "$APPLY" -eq 1 ] && echo deleted || echo 'potentially removable'): runs=${STAT_RUNS} artifacts=${STAT_ARTIFACTS} bytes=$(numfmt --to=iec --suffix=B "$STAT_BYTES" 2>/dev/null || echo "${STAT_BYTES}B") (artifact bytes; log bytes are not exposed by the API)"
-log "API calls: ${DELETES}/${MAX_DELETES} delete calls used, ${CHECK_CALLS} status revalidations$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_DEFERRED" -gt 0 ] && echo " — ${LEFT_DEFERRED} runs kept back by an artifact failure")"
+log "API calls: ${DELETES}/${MAX_DELETES} delete calls used, ${CHECK_CALLS} status revalidations$([ "$LEFT_RUNS" -gt 0 ] && echo " — ${LEFT_RUNS} runs await the next pass")$([ "$LEFT_DEFERRED" -gt 0 ] && echo " — ${LEFT_DEFERRED} runs deferred (artifact accounting)")"
 
 [ "$PARTIAL_REPOS" -gt 0 ] && log "PARTIAL PASS: ${PARTIAL_REPOS} repo(s) were only inspected up to ${MAX_PAGES} pages; their remaining history waits for the next pass"
 

@@ -561,9 +561,15 @@ halfway through a pass.
 
 **Bounded and resumable, on purpose.** Every delete is one core API call against
 a 5 000/hour budget, so a single pass cannot clear a 14k backlog. `--max-deletes`
-(default 1500) bounds a pass, the script reports how many candidates are left,
+(default 1000) bounds a pass, the script reports how many candidates are left,
 and the next night continues where this one stopped. Repos are handled in
 listing order; use `--repo` to target a specific one.
+
+The budget is 1000 rather than 1500 because exact accounting costs calls: each
+deletion may spend a status revalidation, an artifact-inventory check before the
+run delete, and the delete itself — three calls. 3 × 1000 plus the listing stays
+comfortably inside the 5 000/hour allowance; a larger pass would trip it, which
+is precisely the failure mode a bound exists to prevent.
 
 A dry run stops *collecting* at that same budget, so the largest repos report a
 floor rather than a total — it prints a `NOTE` line when that happens. Raise
