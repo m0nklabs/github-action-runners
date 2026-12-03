@@ -2,12 +2,22 @@
 Description=Maandelijkse pruning van de tool-cache (_work/_tool) van de runners
 
 [Timer]
-# monthly = first day of the month at 00:00, spread over an hour so it does not
-# pile onto the nightly pass (04:17). Persistent=false: a missed run is not
-# caught up — cache pruning is never urgent, and a stale timer must not fire
-# during working hours.
-OnCalendar=monthly
-RandomizedDelaySec=1h
+# Three attempts on the first of the month, for the same reason as the nightly
+# timer (issue #10): the prune has a per-runner busy gate, so a single attempt
+# that lands in the middle of CI does nothing — and the next chance would be a
+# month away. An attempt without work is nearly free (four API calls plus a
+# scan), so extra attempts are the cheapest way to hit an idle window.
+#
+# Times are explicit UTC: a bare OnCalendar is LOCAL time and would shift on a
+# non-UTC host without anyone noticing. 00:47/02:47/06:47 sit next to the
+# nightly attempts (02:17/04:17/06:17) and avoid the nightly CI window around
+# 04:15 that made the nightly pass skip all four runners in #10.
+OnCalendar=*-*-01 00:47:00 UTC
+OnCalendar=*-*-01 02:47:00 UTC
+OnCalendar=*-*-01 06:47:00 UTC
+RandomizedDelaySec=10min
+# Persistent=false: a missed run is not caught up. Cache pruning is never
+# urgent, and a stale timer must not fire during working hours.
 Persistent=false
 Unit=runner-gc-tools.service
 
