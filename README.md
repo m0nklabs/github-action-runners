@@ -489,11 +489,15 @@ The nightly pass deliberately leaves `_work/_tool` alone: that is the warm tool
 cache (`setup-*` toolchains). Removing it cannot break a job, but the next job
 that needs an entry downloads it again.
 
-`deploy/install-gc-timer.sh` therefore also installs `runner-gc-tools.timer`
-(monthly, `OnCalendar=monthly`, `RandomizedDelaySec=1h`, `Persistent=false`).
-It runs the same script with `--tools`, so only entries older than `TOOL_DAYS`
-(14) are removed and the same per-runner busy gate applies. `--no-tools`
+`deploy/install-gc-timer.sh` therefore also installs `runner-gc-tools.timer`:
+**three attempts** on the first of the month (00:47, 02:47 and 06:47 UTC,
+`Persistent=false`). It runs the same script with `--tools`, so only entries
+older than `TOOL_DAYS` (14) are removed and the same per-runner busy gate
+applies. The retries exist for the reason issue [#10] exposed on the nightly
+pass: with a single attempt, one busy window costs a whole month. `--no-tools`
 installs the nightly timer only; `--uninstall` removes both timers.
+
+[#10]: https://github.com/m0nklabs/github-action-runners/issues/10
 
 Measured on 2026-11-30: **3.8–3.9 GB per org runner (~15.4 GB total)**, but every
 entry was fresh that day (`CodeQL/2.27.6`, `Python/3.12.16`, `Python/3.14.10`,
