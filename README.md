@@ -457,9 +457,25 @@ Samen met de leeftijdsdrempels kan een net gestartte job dus nooit geraakt
 worden, ook niet als busy-check en verwijdering elkaar op de hiel zitten.
 
 **Periodiek:** `deploy/install-gc-timer.sh` installeert een systemd **user**-timer
-(geen root nodig: de mappen zijn van `flip`), elke nacht rond 04:17 met een
-kwartier spreiding, `Persistent=false`. Terugdraaien: hetzelfde script met
-`--uninstall`.
+(geen root nodig: de mappen zijn van `flip`), `Persistent=false`. Terugdraaien:
+hetzelfde script met `--uninstall`.
+
+De timer probeert het **drie keer per nacht** (02:17, 04:17 en 06:17 UTC, elk met
+een kwartier spreiding) in plaats van één keer. Reden: de opruiming heeft per
+runner een busy-poort, en één poging om 04:17 bleek midden in de nachtelijke CI te
+vallen — op 2026-12-02 stonden alle vier de org-runners bezet, deed de pass niets
+en meldde hij `0B` als succes. Een poging zonder werk kost vier API-calls plus een
+scan, dus extra attempts zijn de goedkoopste manier om een vrij venster te raken.
+
+Een pass waarin geen enkele runner vrij was zegt dat nu expliciet:
+
+```
+klaar — vrijgemaakt: 0B — 4 runner(s) overgeslagen: bezet
+LET OP: geen enkele runner was vrij — deze pass heeft niets opgeruimd; ...
+```
+
+Dat is het verschil tussen "niets op te ruimen" en "niets gedaan", wat zonder die
+regel niet te zien was.
 
 ```bash
 ./deploy/install-gc-timer.sh

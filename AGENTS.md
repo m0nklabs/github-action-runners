@@ -37,7 +37,9 @@ architectuur.
    draaiende runner-versie (die is het doel van de `bin`/`externals`-symlinks),
    nooit `.runner`/`.credentials*`/`svc.sh`/`.path`, en nooit getagde
    docker-images. Een nieuwe klasse toevoegen: eerst droog draaien en de output
-   reviewen.
+   reviewen. De timer probeert het drie keer per nacht; een pass waarin alle
+   runners bezet waren ruimt niets op en zegt dat expliciet in de slotregel — dat
+   is geen fout, maar het mag niet als een gewone `0B`-nacht lezen.
    **Uitzondering — routinematige opruiming aan de GitHub-kant:**
    `bin/run-gc.sh` mag onbeheerd draaien (user-timer via
    `deploy/install-run-gc-timer.sh`), om dezelfde reden: het heeft **twee

@@ -2,11 +2,21 @@
 Description=Dagelijkse opruiming van de self-hosted GitHub Actions runners
 
 [Timer]
-# Elke nacht, met een kwartier spreiding zodat het niet samenvalt met
-# andere nachtelijke taken. Persistent=false: een gemiste run wordt niet
-# ingehaald (opruimen is nooit urgent).
-OnCalendar=*-*-* 04:17:00
+# Drie pogingen per nacht, niet één. De opruiming heeft per runner een busy-poort:
+# is een runner bezet, dan wordt hij overgeslagen. Eén poging om 04:17 bleek
+# midden in de nachtelijke CI te vallen, waardoor op 2026-12-02 alle vier de
+# runners bezet waren en de pass niets deed (issue #10). Een poging zonder werk is
+# bijna gratis (vier API-calls plus een scan), dus meerdere attempts zijn de
+# goedkoopste manier om een vrij venster te raken.
+#
+# Tijden staan expliciet in UTC: een kale OnCalendar is LOCAL time, dus op een
+# niet-UTC host zou dit verschuiven zonder dat iemand het merkt.
+OnCalendar=*-*-* 02:17:00 UTC
+OnCalendar=*-*-* 04:17:00 UTC
+OnCalendar=*-*-* 06:17:00 UTC
 RandomizedDelaySec=15min
+# Persistent=false: een gemiste run wordt niet ingehaald (opruimen is nooit urgent,
+# en een oude timer mag niet midden in de werkdag afvuren).
 Persistent=false
 Unit=runner-gc.service
 

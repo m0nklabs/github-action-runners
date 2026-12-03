@@ -106,6 +106,14 @@ busy_state() {  # busy_state <runner-dir-basename>
   esac
 }
 
+# Waarom deze tellers: een pass waarin alle runners bezet waren ruimt niets op,
+# maar meldde tot nu toe hetzelfde "vrijgemaakt: 0B" als een nacht zonder nieuw
+# afval. Zonder onderscheid is een gemiste opruiming onzichtbaar (issue #10).
+SKIPPED_BUSY=0      # overgeslagen door de busy-poort: er liep werk
+SKIPPED_UNKNOWN=0   # overgeslagen omdat de busy-status niet op te halen was
+PROCESSED=0         # runners die daadwerkelijk gecontroleerd zijn
+DOCKER_RAN=0        # docker heeft in deze pass opgeruimd (los van de busy-poort)
+
 log "runner-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), tools=$TOOLS)"
 
 for dir in "${DIRS[@]}"; do
@@ -114,8 +122,13 @@ for dir in "${DIRS[@]}"; do
   busy=$(busy_state "$base")
   if [ "$busy" != "false" ]; then
     log "$base: OVERGESLAGEN (busy=$busy) — runner kan werk hebben"
+    case "$busy" in
+      true) SKIPPED_BUSY=$((SKIPPED_BUSY + 1)) ;;
+      *)    SKIPPED_UNKNOWN=$((SKIPPED_UNKNOWN + 1)) ;;
+    esac
     continue
   fi
+  PROCESSED=$((PROCESSED + 1))
   log "$base: idle, controleren"
 
   # 1. Oude runner-versies. De draaiende versie is het doel van de symlinks.
@@ -196,6 +209,7 @@ if command -v docker >/dev/null 2>&1; then
   if [ "$dangling" -gt 0 ] 2>/dev/null; then
     if [ "$APPLY" -eq 1 ]; then
       freed=$(docker image prune -f --filter until=24h 2>/dev/null | tail -1 || true)
+      DOCKER_RAN=1
       log "docker: ${dangling} dangling image(s) ouder dan 24h opgeruimd — ${freed:-ok}"
     else
       log "docker: zou ${dangling} dangling image(s) ouder dan 24h opruimen"
@@ -203,10 +217,26 @@ if command -v docker >/dev/null 2>&1; then
   fi
   if [ "$APPLY" -eq 1 ]; then
     docker builder prune -f --filter until=24h >/dev/null 2>&1 || true
+    DOCKER_RAN=1
   else
     log "docker: zou build-cache ouder dan 24h opruimen"
   fi
 fi
 
 total=$(awk '{s+=$1} END {print s+0}' "$TOTAL_FILE")
-log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")"
+skips=""
+[ "$SKIPPED_BUSY" -gt 0 ] && skips="${skips} — ${SKIPPED_BUSY} runner(s) overgeslagen: bezet"
+[ "$SKIPPED_UNKNOWN" -gt 0 ] && skips="${skips} — ${SKIPPED_UNKNOWN} runner(s) overgeslagen: status onbekend"
+log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")${skips}"
+
+# Een pass zonder één vrije runner heeft geen runner-mappen opgeruimd. Dat is geen
+# fout (de busy-poort doet zijn werk), maar het mag niet als een gewone 0B-nacht
+# lezen. Bewust toegespitst op de runner-mappen: de docker-opruiming onderaan hangt
+# níet van de busy-poort af en kan dus wél iets hebben opgeruimd.
+if [ "$PROCESSED" -eq 0 ] && [ "$((SKIPPED_BUSY + SKIPPED_UNKNOWN))" -gt 0 ]; then
+  if [ "$DOCKER_RAN" -eq 1 ]; then
+    log "LET OP: geen enkele runner was vrij — de runner-mappen zijn niet opgeruimd (docker liep wel, zie hierboven); de volgende poging loopt vanzelf (meerdere attempts per nacht)"
+  else
+    log "LET OP: geen enkele runner was vrij — de runner-mappen zijn niet opgeruimd; de volgende poging loopt vanzelf (meerdere attempts per nacht)"
+  fi
+fi
