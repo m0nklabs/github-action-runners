@@ -106,6 +106,13 @@ busy_state() {  # busy_state <runner-dir-basename>
   esac
 }
 
+# Waarom deze tellers: een pass waarin alle runners bezet waren ruimt niets op,
+# maar meldde tot nu toe hetzelfde "vrijgemaakt: 0B" als een nacht zonder nieuw
+# afval. Zonder onderscheid is een gemiste opruiming onzichtbaar (issue #10).
+SKIPPED_BUSY=0      # overgeslagen door de busy-poort: er liep werk
+SKIPPED_UNKNOWN=0   # overgeslagen omdat de busy-status niet op te halen was
+PROCESSED=0         # runners die daadwerkelijk gecontroleerd zijn
+
 log "runner-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), tools=$TOOLS)"
 
 for dir in "${DIRS[@]}"; do
@@ -114,8 +121,13 @@ for dir in "${DIRS[@]}"; do
   busy=$(busy_state "$base")
   if [ "$busy" != "false" ]; then
     log "$base: OVERGESLAGEN (busy=$busy) — runner kan werk hebben"
+    case "$busy" in
+      true) SKIPPED_BUSY=$((SKIPPED_BUSY + 1)) ;;
+      *)    SKIPPED_UNKNOWN=$((SKIPPED_UNKNOWN + 1)) ;;
+    esac
     continue
   fi
+  PROCESSED=$((PROCESSED + 1))
   log "$base: idle, controleren"
 
   # 1. Oude runner-versies. De draaiende versie is het doel van de symlinks.
@@ -209,4 +221,13 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 total=$(awk '{s+=$1} END {print s+0}' "$TOTAL_FILE")
-log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")"
+skips=""
+[ "$SKIPPED_BUSY" -gt 0 ] && skips="${skips} — ${SKIPPED_BUSY} runner(s) overgeslagen: bezet"
+[ "$SKIPPED_UNKNOWN" -gt 0 ] && skips="${skips} — ${SKIPPED_UNKNOWN} runner(s) overgeslagen: status onbekend"
+log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")${skips}"
+
+# Een pass zonder één vrije runner heeft niets opgeruimd. Dat is geen fout (de
+# busy-poort doet zijn werk), maar het mag niet als een gewone 0B-nacht lezen.
+if [ "$PROCESSED" -eq 0 ] && [ "$((SKIPPED_BUSY + SKIPPED_UNKNOWN))" -gt 0 ]; then
+  log "LET OP: geen enkele runner was vrij — deze pass heeft niets opgeruimd; de volgende poging loopt vanzelf (meerdere attempts per nacht)"
+fi
