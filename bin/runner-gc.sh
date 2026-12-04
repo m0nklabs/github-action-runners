@@ -108,17 +108,22 @@ busy_state() {  # busy_state <runner-dir-basename> -> true|false|unregistered|un
     *) echo unknown; return ;;
   esac
   case "$out" in
-    true) echo true ;;
+    true)  echo true ;;
     false) echo false ;;
-    *)
-      # Geen busy-vlag. Als de call zelf slaagde, staat deze runner simpelweg niet
-      # in de lijst: dat is een feit en geen twijfel — op een niet-geregistreerde
-      # runner kan geen job lopen. Alleen een mislukte call blijft "unknown".
+    "")
+      # Leeg antwoord. Slaagde de call, dan staat deze runner niet in de lijst: dat
+      # is een feit en geen twijfel — op een niet-geregistreerde runner kan geen
+      # job lopen. Een mislukte call blijft "unknown".
       if [ "$call_ok" -eq 0 ]; then
         echo unregistered
       else
         echo unknown
       fi
+      ;;
+    *)
+      # Onverwachte, niet-lege waarde (bijv. `null` als busy in het antwoord). Dat
+      # is geen bewijs van afwezigheid, dus overslaan zoals voorheen.
+      echo unknown
       ;;
   esac
 }
