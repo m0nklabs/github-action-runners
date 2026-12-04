@@ -83,26 +83,64 @@ TOTAL_FILE=$(mktemp)
 trap 'rm -f "$TOTAL_FILE"' EXIT
 
 # Busy-status per runner uit de GitHub-API. Geeft "true"/"false"/"unknown".
-busy_state() {  # busy_state <runner-dir-basename>
-  local base=$1 out
+busy_state() {  # busy_state <runner-dir-basename> -> true|false|unregistered|unknown
+  local base=$1 out="" raw="" call_ok=1
   case "$base" in
     actions-runner-*)
       # De map heet actions-runner-N, de runner in de API m0nklabs-runner-N.
       local rname="m0nklabs-runner-${base#actions-runner-}"
-      out=$(gh api "orgs/${ORG}/actions/runners" --paginate -q \
-        ".runners[] | select(.name == \"${rname}\") | .busy" 2>/dev/null | head -1) || out=""
+      # De exitstatus van gh moet apart worden opgevangen: in een pijp met head
+      # is $? altijd 0, en dan zou een API-fout op "niet geregistreerd" lijken.
+      if raw=$(gh api "orgs/${ORG}/actions/runners" --paginate -q \
+        ".runners[] | select(.name == \"${rname}\") | .busy" 2>/dev/null); then
+        call_ok=0
+        out=$(printf '%s\n' "$raw" | head -1)
+      fi
       ;;
     run-*)
       local repo=${base#run-}
-      out=$(gh api "repos/${PERSONAL}/${repo}/actions/runners" --paginate -q \
-        ".runners[] | select(.name == \"${PERSONAL}-${repo}-runner\") | .busy" 2>/dev/null | head -1) || out=""
+      if raw=$(gh api "repos/${PERSONAL}/${repo}/actions/runners" --paginate -q \
+        ".runners[] | select(.name == \"${PERSONAL}-${repo}-runner\") | .busy" 2>/dev/null); then
+        call_ok=0
+        out=$(printf '%s\n' "$raw" | head -1)
+      fi
       ;;
-    *) out="" ;;
+    *) echo unknown; return ;;
   esac
   case "$out" in
     true) echo true ;;
     false) echo false ;;
-    *) echo unknown ;;
+    *)
+      # Geen busy-vlag. Als de call zelf slaagde, staat deze runner simpelweg niet
+      # in de lijst: dat is een feit en geen twijfel — op een niet-geregistreerde
+      # runner kan geen job lopen. Alleen een mislukte call blijft "unknown".
+      if [ "$call_ok" -eq 0 ]; then
+        echo unregistered
+      else
+        echo unknown
+      fi
+      ;;
+  esac
+}
+
+# Loopt er nog een service voor deze runner-map? Nodig om een dode installatie te
+# onderscheiden van eentje waar de service nog zijn best doet. Let op: een
+# achtergebleven unit-FILE zegt niets — die is bij een dode runner `disabled` en
+# `inactive`. Alleen `is-active` telt. Bij twijfel of fout: "actief" teruggeven,
+# dus nooit valselijks "dood".
+runner_service_active() {  # runner_service_active <runner-dir-basename>
+  local base=$1 unit rc
+  case "$base" in
+    actions-runner-*) unit="actions.runner.m0nklabs.m0nklabs-runner-${base#actions-runner-}.service" ;;
+    run-*)            unit="actions.runner.${PERSONAL}-${base#run-}.${PERSONAL}-${base#run-}-runner.service" ;;
+    *) return 0 ;;
+  esac
+  systemctl is-active --quiet "$unit" 2>/dev/null
+  rc=$?
+  case "$rc" in
+    0)   return 0 ;;   # actief
+    3|4) return 1 ;;   # inactive / geen zo'n unit
+    *)   return 0 ;;   # systemd gaf een andere fout: niet opruimen op een gok
   esac
 }
 
@@ -113,6 +151,7 @@ SKIPPED_BUSY=0      # overgeslagen door de busy-poort: er liep werk
 SKIPPED_UNKNOWN=0   # overgeslagen omdat de busy-status niet op te halen was
 PROCESSED=0         # runners die daadwerkelijk gecontroleerd zijn
 DOCKER_RAN=0        # docker heeft in deze pass opgeruimd (los van de busy-poort)
+UNREGISTERED=0      # mappen waarvan de runner niet meer bij GitHub geregistreerd staat
 
 log "runner-gc start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), tools=$TOOLS)"
 
@@ -120,16 +159,27 @@ for dir in "${DIRS[@]}"; do
   [ -d "$dir" ] || continue
   base=$(basename "$dir")
   busy=$(busy_state "$base")
-  if [ "$busy" != "false" ]; then
+  if [ "$busy" = "unregistered" ]; then
+    # Niet geregistreerd: er kan geen job lopen, dus de busy-poort hoeft niet te
+    # blokkeren. De leeftijdsdrempels bepalen nog steeds wat er binnen dit pad
+    # opgeruimd mag worden.
+    UNREGISTERED=$((UNREGISTERED + 1))
+    if runner_service_active "$base"; then
+      log "$base: niet geregistreerd bij GitHub, maar de service is nog actief — controleren"
+    else
+      log "$base: LET OP — geen systemd-unit én niet geregistreerd: dode installatie; opruimen of de map verwijderen is een operator-beslissing (AGENTS.md regel 5)"
+    fi
+  elif [ "$busy" != "false" ]; then
     log "$base: OVERGESLAGEN (busy=$busy) — runner kan werk hebben"
     case "$busy" in
       true) SKIPPED_BUSY=$((SKIPPED_BUSY + 1)) ;;
       *)    SKIPPED_UNKNOWN=$((SKIPPED_UNKNOWN + 1)) ;;
     esac
     continue
+  else
+    log "$base: idle, controleren"
   fi
   PROCESSED=$((PROCESSED + 1))
-  log "$base: idle, controleren"
 
   # 1. Oude runner-versies. De draaiende versie is het doel van de symlinks.
   cur_bin=$(readlink -f "$dir/bin" 2>/dev/null || true)
@@ -227,6 +277,7 @@ total=$(awk '{s+=$1} END {print s+0}' "$TOTAL_FILE")
 skips=""
 [ "$SKIPPED_BUSY" -gt 0 ] && skips="${skips} — ${SKIPPED_BUSY} runner(s) overgeslagen: bezet"
 [ "$SKIPPED_UNKNOWN" -gt 0 ] && skips="${skips} — ${SKIPPED_UNKNOWN} runner(s) overgeslagen: status onbekend"
+[ "$UNREGISTERED" -gt 0 ] && skips="${skips} — ${UNREGISTERED} niet (meer) geregistreerd"
 log "klaar — $([ "$APPLY" -eq 1 ] && echo 'vrijgemaakt' || echo 'potentieel vrij te maken'): $(numfmt --to=iec --suffix=B "$total" 2>/dev/null || echo "${total}B")${skips}"
 
 # Een pass zonder één vrije runner heeft geen runner-mappen opgeruimd. Dat is geen

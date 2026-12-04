@@ -456,6 +456,24 @@ runner bezet, onbekend of faalt de API, dan wordt hij **volledig overgeslagen**.
 Samen met de leeftijdsdrempels kan een net gestartte job dus nooit geraakt
 worden, ook niet als busy-check en verwijdering elkaar op de hiel zitten.
 
+**Eén uitzondering, en die is bewust:** als de API-call **slaagt** maar de runner
+staat niet in de lijst, dan is hij niet geregistreerd — en op een
+niet-geregistreerde runner kan geen job lopen. Zo'n map wordt dus niet
+overgeslagen maar gewoon gecontroleerd (met dezelfde leeftijdsdrempels). Een
+mislukte call blijft `onbekend` en wordt wél overgeslagen: dat verschil is het
+verschil tussen een feit en een twijfel.
+
+Staat er ook geen actieve systemd-service achter, dan meldt de pass hem als dode
+installatie:
+
+```
+run-agent-forge: LET OP — geen systemd-unit én niet geregistreerd: dode installatie; ...
+```
+
+De map zelf wordt nooit verwijderd — dat is een operator-beslissing (AGENTS.md
+regel 5). De melding maakt hem alleen zichtbaar in plaats van hem elke nacht stil
+over te slaan.
+
 **Periodiek:** `deploy/install-gc-timer.sh` installeert een systemd **user**-timer
 (geen root nodig: de mappen zijn van `flip`), `Persistent=false`. Terugdraaien:
 hetzelfde script met `--uninstall`.
