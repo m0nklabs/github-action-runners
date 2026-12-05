@@ -130,7 +130,8 @@ while IFS= read -r repo; do
     # config.sh refuses to configure a directory that is already configured, and
     # --replace only replaces the REMOTE registration. So this state needs a local
     # deconfigure first; pretending to register would fail confusingly.
-    log "${repo}: ERROR — ${dir}/.runner exists but GitHub has no registration for ${name}; remove the local config first (cd ${dir} && ./config.sh remove --token <token>, or delete .runner and .credentials*) and run again"
+    printf -v qdir '%q' "$dir"
+    log "${repo}: ERROR — ${dir}/.runner exists but GitHub has no registration for ${name}; remove the local config first (cd ${qdir} && ./config.sh remove --token <token>, or delete .runner and .credentials*) and run again"
     failed=$((failed + 1))
     continue
   fi
@@ -211,7 +212,8 @@ while IFS= read -r repo; do
       else
         # Print BOTH steps: install alone leaves the runner offline, and following
         # half a command is worse than following none.
-        log "${repo}: service NOT installed — run: cd ${dir} && sudo ./svc.sh install flip && sudo ./svc.sh start"
+        printf -v qdir '%q' "$dir"
+        log "${repo}: service NOT installed — run: cd ${qdir} && sudo ./svc.sh install flip && sudo ./svc.sh start"
         failed=$((failed + 1))
       fi
     fi
