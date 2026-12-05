@@ -60,6 +60,18 @@ command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
+# svc.sh needs root. Run it directly when we are root, otherwise via sudo -n so an
+# unattended run never hangs on a password prompt; the caller reports the failure.
+svc_as_root() {  # svc_as_root <dir> <svc.sh arguments...>
+  local dir=$1
+  shift
+  if [ "$(id -u)" -eq 0 ]; then
+    ( cd "$dir" && ./svc.sh "$@" )
+  else
+    ( cd "$dir" && sudo -n ./svc.sh "$@" )
+  fi
+}
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 # grep exits 1 when nothing matches; under `pipefail` that would kill the script
@@ -93,9 +105,20 @@ while IFS= read -r repo; do
   # skip only when the directory is configured too, otherwise a fresh VM would skip
   # every runner it just unpacked and leave orphaned offline registrations behind.
   registered=0
-  if gh api "repos/${OWNER}/${repo}/actions/runners" \
-       --jq ".runners[]? | select(.name == \"${name}\") | .name" 2>/dev/null | grep -qx "$name"; then
-    registered=1
+  if runners_raw=$(gh api "repos/${OWNER}/${repo}/actions/runners" \
+       --jq ".runners[]? | select(.name == \"${name}\") | .name" 2>&1); then
+    [ -n "$runners_raw" ] && registered=1
+  else
+    # An expired token or a failing API is NOT "no registration": reporting the
+    # runner as missing would invite a pointless registration attempt and hide the
+    # real problem.
+    case "$runners_raw" in
+      "{"*) detail="API returned an error body" ;;
+      *)    detail=$(printf '%s' "$runners_raw" | head -1) ;;
+    esac
+    log "${repo}: ERROR — could not read the runner list: ${detail}"
+    failed=$((failed + 1))
+    continue
   fi
   configured=0
   [ -f "${dir}/.runner" ] && configured=1
@@ -142,24 +165,35 @@ while IFS= read -r repo; do
 
   # Services are handled on their own: adding --services to an earlier --apply run
   # must still install the units, so this cannot sit behind the registration branch.
+  # But a dry run must not touch systemd, however passwordless sudo happens to be:
+  # without --apply this only says what it would do.
   if [ "$SERVICES" -eq 1 ]; then
     if [ ! -x "${dir}/svc.sh" ]; then
       log "${repo}: ERROR — ${dir}/svc.sh is missing; cannot install the unit"
       failed=$((failed + 1))
-    elif [ "$(id -u)" -eq 0 ]; then
-      ( cd "$dir" && ./svc.sh install flip ) && log "${repo}: service ${unit} installed"
-    elif ( cd "$dir" && sudo -n ./svc.sh install flip ) 2>/dev/null; then
-      log "${repo}: service ${unit} installed (via sudo -n)"
+    elif [ "$APPLY" -eq 0 ]; then
+      log "${repo}: would install and start ${unit} (needs root)"
     else
-      log "${repo}: service NOT installed — run: sudo ${dir}/svc.sh install flip"
-      failed=$((failed + 1))
+      # svc.sh install only installs and enables; without `start` the restored
+      # runners stay offline and a post-rebuild runbook ends in a dead pool.
+      if svc_as_root "$dir" install flip 2>/dev/null; then
+        if svc_as_root "$dir" start 2>/dev/null; then
+          log "${repo}: service ${unit} installed and started"
+        else
+          log "${repo}: ERROR — ${unit} installed but did not start; check: journalctl -u ${unit}"
+          failed=$((failed + 1))
+        fi
+      else
+        log "${repo}: service NOT installed — run: sudo ${dir}/svc.sh install flip"
+        failed=$((failed + 1))
+      fi
     fi
   fi
 
 done < "$TMP/repos.txt"
 
 log "done — already=${present} missing=${missing} registered=${done_ok} failed=${failed}"
-if [ "$SERVICES" -eq 1 ] && [ "$done_ok" -gt 0 ]; then
+if [ "$APPLY" -eq 1 ] && [ "$SERVICES" -eq 1 ] && [ "$done_ok" -gt 0 ]; then
   if [ "$(id -u)" -eq 0 ]; then
     systemctl daemon-reload && log "systemd daemon-reload done"
   elif sudo -n systemctl daemon-reload 2>/dev/null; then

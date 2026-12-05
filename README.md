@@ -443,8 +443,12 @@ script `.path` op het volledige PATH, om dezelfde reden als
 `deploy/install-services.sh`: `config.sh` schrijft een minimaal PATH waarin
 `/usr/local/bin` en vrienden ontbreken.
 
-`--services` installeert de units en heeft root nodig; zonder root print het de
-`sudo …/svc.sh install flip`-regel per runner in plaats van te doen alsof.
+`--services` installeert de units **en start ze** (`svc.sh install` zet de unit
+alleen klaar; zonder `start` staan de herstelde runners offline). Het heeft root
+nodig en werkt daarom via `sudo -n`; zonder root print het de kale
+`sudo …/svc.sh install flip`-regel in plaats van te doen alsof. Zonder `--apply`
+raakt het systemd niet aan, ook niet als sudo zonder wachtwoord werkt — het zegt
+alleen wat het zou doen.
 
 ---
 
