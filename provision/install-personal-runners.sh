@@ -105,7 +105,10 @@ while IFS= read -r repo; do
   # skip only when the directory is configured too, otherwise a fresh VM would skip
   # every runner it just unpacked and leave orphaned offline registrations behind.
   registered=0
-  if runners_raw=$(gh api "repos/${OWNER}/${repo}/actions/runners" \
+  # --paginate is not optional here: the endpoint returns 30 per page, and a match
+  # on a later page would otherwise read as "not registered" and send a configured
+  # directory into the stale-config branch.
+  if runners_raw=$(gh api --paginate "repos/${OWNER}/${repo}/actions/runners" \
        --jq ".runners[]? | select(.name == \"${name}\") | .name" 2>&1); then
     [ -n "$runners_raw" ] && registered=1
   else
