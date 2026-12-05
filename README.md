@@ -445,8 +445,9 @@ script `.path` op het volledige PATH, om dezelfde reden als
 
 `--services` installeert de units **en start ze** (`svc.sh install` zet de unit
 alleen klaar; zonder `start` staan de herstelde runners offline). Het heeft root
-nodig en werkt daarom via `sudo -n`; zonder root print het de kale
-`sudo …/svc.sh install flip`-regel in plaats van te doen alsof. Zonder `--apply`
+nodig en werkt daarom via `sudo -n`; zonder root print het de volledige regel
+(`cd <dir> && sudo ./svc.sh install flip && sudo ./svc.sh start`) in plaats van te
+doen alsof — inclusief de `start`, want `install` alleen laat de runner offline. Zonder `--apply`
 raakt het systemd niet aan, ook niet als sudo zonder wachtwoord werkt — het zegt
 alleen wat het zou doen.
 

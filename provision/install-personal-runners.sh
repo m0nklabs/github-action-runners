@@ -206,7 +206,9 @@ while IFS= read -r repo; do
           failed=$((failed + 1))
         fi
       else
-        log "${repo}: service NOT installed — run: sudo ${dir}/svc.sh install flip"
+        # Print BOTH steps: install alone leaves the runner offline, and following
+        # half a command is worse than following none.
+        log "${repo}: service NOT installed — run: cd ${dir} && sudo ./svc.sh install flip && sudo ./svc.sh start"
         failed=$((failed + 1))
       fi
     fi
