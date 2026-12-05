@@ -1,0 +1,45 @@
+# Personal (repo-scoped) runners for user m0nk111 — manifest
+#
+# One repository per line: the runner for <repo> lives in
+# /home/flip/github-action-runners-m0nk111/run-<repo>, is registered on
+# https://github.com/m0nk111/<repo> under the name m0nk111-<repo>-runner, and runs
+# as the systemd unit actions.runner.m0nk111-<repo>.m0nk111-<repo>-runner.service.
+# provision/install-personal-runners.sh reads this file; nothing else does.
+#
+# Captured 2026-12-05 from the live host, because these were never versioned
+# anywhere else: the directories carry config.sh/bin/externals and are gitignored,
+# so a rebuild would otherwise erase every trace of which runners existed
+# (issue #15, item 6). Comments are data, not decoration: a line that is commented
+# out records a decision not to restore that runner.
+
+## Restored by the script (18)
+
+agent-orchestrator
+CouncilOfDicks
+deepseek-harness
+extensions
+flake8
+hermes-agent
+HiDream-I1
+live-swe-agent
+llama.cpp
+Marlin
+mindcraft
+Mycodo
+RimBridgeServer
+RWAILib
+software-agent-sdk
+template-helper
+terminal-paste-image-vscode
+vllm
+
+## Dropped — do NOT provision (2, measured 2026-12-05)
+#
+# These two are dead installations: no systemd unit, no runner registered on the
+# repo (the repos themselves still exist and return an empty runner list), and
+# nothing has run on them for months. They occupy 683 MB each (1.37 GB total) and
+# were being skipped silently by the nightly cleanup until issue #13 made that
+# visible. Restoring them would recreate two runners nothing uses.
+#
+# agent-forge
+# agent-forge-test

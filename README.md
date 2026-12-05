@@ -408,6 +408,38 @@ Verwijderen:
 sudo ./deploy/uninstall-all.sh
 ```
 
+### Personal (repo-scoped) runners — `provision/install-personal-runners.sh`
+
+Naast de org-pool draait er een set **repo-scoped** runners voor het persoonlijke
+account (`m0nk111`): één per repository, in
+`/home/flip/github-action-runners-m0nk111/run-<repo>`, met de naam
+`m0nk111-<repo>-runner`. Die zijn bewust **niet** `gpu`-gelabeld — dat label hoort
+bij de centrale pool (AGENTS.md regel 2) — en hebben daarom ook geen systemd
+drop-in.
+
+Ze bestonden alleen als map op deze host, dus een rebuild zou de wetenschap
+wegvagen wélke repositories een runner hadden. Daarom staan ze nu in
+[`provision/personal-runners.manifest`](provision/personal-runners.manifest) (één
+repo per regel; een uitgecommentarieerde regel is een genomen beslissing om die
+runner *niet* terug te zetten) en zet dit script ze terug:
+
+```bash
+./provision/install-personal-runners.sh                     # rapport, niets doen
+./provision/install-personal-runners.sh --apply             # registreer wat ontbreekt
+./provision/install-personal-runners.sh --only vllm         # één repository
+sudo ./provision/install-personal-runners.sh --apply --services
+```
+
+Droog draaien is de default; een repository die al geregistreerd staat wordt
+overgeslagen (tweemaal draaien is ongevaarlijk); een bestaande map wordt nooit
+aangeraakt — de runner-bundel moet er eerst zijn uitgepakt. Na `config.sh` zet het
+script `.path` op het volledige PATH, om dezelfde reden als
+`deploy/install-services.sh`: `config.sh` schrijft een minimaal PATH waarin
+`/usr/local/bin` en vrienden ontbreken.
+
+`--services` installeert de units en heeft root nodig; zonder root print het de
+`sudo …/svc.sh install flip`-regel per runner in plaats van te doen alsof.
+
 ---
 
 ## Management van de draaiende runners
