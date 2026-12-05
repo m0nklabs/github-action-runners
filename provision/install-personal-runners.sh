@@ -82,6 +82,14 @@ grep -vE '^[[:space:]]*(#|$)' "$MANIFEST" | tr -d ' \t' > "$TMP/repos.txt" || tr
 REPO_COUNT=$(wc -l < "$TMP/repos.txt" | tr -d ' ')
 [ "$REPO_COUNT" -gt 0 ] || { echo "manifest is empty: ${MANIFEST}" >&2; exit 2; }
 
+# A mistyped --only would filter every entry away and exit 0, which reads exactly
+# like a successful restore. Fail instead.
+if [ -n "$ONLY" ] && ! grep -qxF "$ONLY" "$TMP/repos.txt"; then
+  echo "--only ${ONLY} is not in ${MANIFEST}; nothing would be done. Known repositories:" >&2
+  sed 's/^/  /' "$TMP/repos.txt" >&2
+  exit 2
+fi
+
 log "install-personal-runners start (mode=$([ "$APPLY" -eq 1 ] && echo apply || echo dry-run), services=${SERVICES}, owner=${OWNER})"
 log "manifest: ${REPO_COUNT} repo('s), base dir ${BASE_DIR}"
 
