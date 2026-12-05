@@ -24,7 +24,10 @@
 # Safety: dry run is the default; a repository that already has
 # m0nk111-<repo>-runner is skipped, so running it twice is harmless; an existing
 # directory is never touched — the runner tarball has to be unpacked there first.
-# Service installation needs root and therefore only happens with --services.
+# Run this as the normal user (flip), NOT with sudo: `gh` reads its credentials
+# from that user's hosts.yml, and sudo would hand gh a root environment without
+# them. --services elevates only the svc.sh commands (sudo -n, falling back to
+# printing the exact command).
 #
 set -euo pipefail
 
@@ -85,57 +88,83 @@ while IFS= read -r repo; do
   name="${OWNER}-${repo}-runner"
   unit="actions.runner.${OWNER}-${repo}.${OWNER}-${repo}-runner.service"
 
+  # A registration on GitHub survives a rebuild; the local directory does not. So
+  # "the name exists remotely" is NOT proof that this host has a working runner —
+  # skip only when the directory is configured too, otherwise a fresh VM would skip
+  # every runner it just unpacked and leave orphaned offline registrations behind.
+  registered=0
   if gh api "repos/${OWNER}/${repo}/actions/runners" \
        --jq ".runners[]? | select(.name == \"${name}\") | .name" 2>/dev/null | grep -qx "$name"; then
+    registered=1
+  fi
+  configured=0
+  [ -f "${dir}/.runner" ] && configured=1
+
+  if [ "$registered" -eq 1 ] && [ "$configured" -eq 1 ]; then
     present=$((present + 1))
-    log "${repo}: already registered — skipped"
-    continue
-  fi
-  missing=$((missing + 1))
-
-  if [ ! -x "${dir}/config.sh" ]; then
-    log "${repo}: ERROR — ${dir}/config.sh is missing; unpack the runner tarball there first (README \"Installatie / herinstallatie\")"
-    failed=$((failed + 1))
-    continue
-  fi
-
-  if [ "$APPLY" -eq 0 ]; then
-    log "${repo}: would register as ${name} in ${dir}, then set .path"
-    continue
-  fi
-
-  token=$(gh api -X POST "repos/${OWNER}/${repo}/actions/runners/registration-token" --jq .token 2>/dev/null || true)
-  if [ -z "$token" ]; then
-    log "${repo}: ERROR — no registration token; does the gh token carry admin:org or repo rights on ${OWNER}/${repo}?"
-    failed=$((failed + 1))
-    continue
-  fi
-
-  if ( cd "$dir" && ./config.sh --url "https://github.com/${OWNER}/${repo}" --token "$token" \
-         --name "$name" --work "_work" --unattended --replace >/dev/null ); then
-    # config.sh writes a minimal PATH; without this a job cannot see /usr/local/bin
-    # and friends (see deploy/install-services.sh for the same fix on the org pool).
-    printf '%s\n' "$FULL_PATH" > "${dir}/.path"
-    done_ok=$((done_ok + 1))
-    log "${repo}: registered as ${name}, .path set"
+    log "${repo}: already registered and configured — registration skipped"
   else
-    log "${repo}: ERROR — config.sh failed"
-    failed=$((failed + 1))
-    continue
-  fi
+    missing=$((missing + 1))
+    if [ "$registered" -eq 1 ]; then
+      log "${repo}: stale registration on GitHub without local config — will replace it"
+    fi
 
-  if [ "$SERVICES" -eq 1 ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-      ( cd "$dir" && ./svc.sh install flip ) && log "${repo}: service ${unit} installed"
+    if [ ! -x "${dir}/config.sh" ]; then
+      log "${repo}: ERROR — ${dir}/config.sh is missing; unpack the runner tarball there first (README \"Installatie / herinstallatie\")"
+      failed=$((failed + 1))
+      continue
+    fi
+
+    if [ "$APPLY" -eq 0 ]; then
+      log "${repo}: would register as ${name} in ${dir}, then set .path"
     else
-      log "${repo}: service NOT installed (needs root) — run: sudo ${dir}/svc.sh install flip"
+      token=$(gh api -X POST "repos/${OWNER}/${repo}/actions/runners/registration-token" --jq .token 2>/dev/null || true)
+      if [ -z "$token" ]; then
+        log "${repo}: ERROR — no registration token; does the gh token carry admin:org or repo rights on ${OWNER}/${repo}?"
+        failed=$((failed + 1))
+        continue
+      fi
+
+      if ( cd "$dir" && ./config.sh --url "https://github.com/${OWNER}/${repo}" --token "$token" \
+             --name "$name" --work "_work" --unattended --replace >/dev/null ); then
+        # config.sh writes a minimal PATH; without this a job cannot see /usr/local/bin
+        # and friends (see deploy/install-services.sh for the same fix on the org pool).
+        printf '%s\n' "$FULL_PATH" > "${dir}/.path"
+        done_ok=$((done_ok + 1))
+        log "${repo}: registered as ${name}, .path set"
+      else
+        log "${repo}: ERROR — config.sh failed"
+        failed=$((failed + 1))
+        continue
+      fi
     fi
   fi
+
+  # Services are handled on their own: adding --services to an earlier --apply run
+  # must still install the units, so this cannot sit behind the registration branch.
+  if [ "$SERVICES" -eq 1 ]; then
+    if [ ! -x "${dir}/svc.sh" ]; then
+      log "${repo}: ERROR — ${dir}/svc.sh is missing; cannot install the unit"
+      failed=$((failed + 1))
+    elif [ "$(id -u)" -eq 0 ]; then
+      ( cd "$dir" && ./svc.sh install flip ) && log "${repo}: service ${unit} installed"
+    elif ( cd "$dir" && sudo -n ./svc.sh install flip ) 2>/dev/null; then
+      log "${repo}: service ${unit} installed (via sudo -n)"
+    else
+      log "${repo}: service NOT installed — run: sudo ${dir}/svc.sh install flip"
+      failed=$((failed + 1))
+    fi
+  fi
+
 done < "$TMP/repos.txt"
 
 log "done — already=${present} missing=${missing} registered=${done_ok} failed=${failed}"
-if [ "$APPLY" -eq 1 ] && [ "$SERVICES" -eq 1 ] && [ "$(id -u)" -eq 0 ] && [ "$done_ok" -gt 0 ]; then
-  systemctl daemon-reload && log "systemd daemon-reload done"
+if [ "$SERVICES" -eq 1 ] && [ "$done_ok" -gt 0 ]; then
+  if [ "$(id -u)" -eq 0 ]; then
+    systemctl daemon-reload && log "systemd daemon-reload done"
+  elif sudo -n systemctl daemon-reload 2>/dev/null; then
+    log "systemd daemon-reload done (via sudo -n)"
+  fi
 fi
 
 if [ "$failed" -gt 0 ]; then

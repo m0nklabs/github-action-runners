@@ -427,8 +427,14 @@ runner *niet* terug te zetten) en zet dit script ze terug:
 ./provision/install-personal-runners.sh                     # rapport, niets doen
 ./provision/install-personal-runners.sh --apply             # registreer wat ontbreekt
 ./provision/install-personal-runners.sh --only vllm         # één repository
-sudo ./provision/install-personal-runners.sh --apply --services
+./provision/install-personal-runners.sh --apply --services  # ... en de units erbij
 ```
+
+**Draai dit als `flip`, niet met `sudo`.** `gh` leest zijn credentials uit
+`~/.config/gh/hosts.yml` van de aanroepende gebruiker; onder `sudo` krijgt `gh`
+een root-omgeving zonder die auth, en dan faalt élke registratie-token-aanvraag.
+`--services` verhoogt daarom alleen de `svc.sh`-commando's zelf (`sudo -n`, met de
+kale `sudo`-regel als fallback).
 
 Droog draaien is de default; een repository die al geregistreerd staat wordt
 overgeslagen (tweemaal draaien is ongevaarlijk); een bestaande map wordt nooit
