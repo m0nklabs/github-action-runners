@@ -408,6 +408,27 @@ Verwijderen:
 sudo ./deploy/uninstall-all.sh
 ```
 
+### Pool verifiëren — `provision/verify-pool.sh`
+
+Na een rebuild is "de runners staan online" niet genoeg. Op 2026-12-05 kwam de pool
+terug met 4/4 org-runners `online` terwijl **geen** ervan het `gpu`-label droeg;
+`gpu-ci.yml` scheduled op `runs-on: [self-hosted, Linux, gpu]`, dus al het GPU-werk
+zou eindeloos in de wachtrij hebben gestaan terwijl de pool groen meldde. Daarom is
+de handmatige checklist uit de post-rebuild runbook nu één commando:
+
+```bash
+./provision/verify-pool.sh            # rapport; exit 1 bij een FAIL
+./provision/verify-pool.sh --strict   # WARN telt ook als fout
+```
+
+Het controleert: gh-scopes (`admin:org`, `workflow`), per org-runner **online én het
+`gpu`-label**, de vier units en hun mappen, de personal runners uit het manifest
+(geregistreerd + unit actief), de drie user-timers **met een volgende elapse**, en
+rapporteert drift tussen de gedocumenteerde `PATH`/GPU-omgeving en wat deze host
+werkelijk heeft. Het raakt niets aan; `--strict` is voor CI of een strakke handmatige
+check. Draai het uit de echte checkout, of zet `BASE_DIR` als je vanuit een worktree
+werkt (de runner-mappen zijn gitignored en staan daar niet).
+
 ### Personal (repo-scoped) runners — `provision/install-personal-runners.sh`
 
 Naast de org-pool draait er een set **repo-scoped** runners voor het persoonlijke
