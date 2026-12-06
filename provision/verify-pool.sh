@@ -74,13 +74,25 @@ printf 'verify-pool — %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 ## 1. gh-scopes --------------------------------------------------------------
 head_ "1. gh-authenticatie"
-scopes=$(gh auth status 2>&1 | grep -o "Token scopes:.*" | head -1 || true)
-for need in admin:org workflow; do
-  case "$scopes" in
-    *"'${need}'"*) ok "scope '${need}' aanwezig" ;;
-    *) bad "scope '${need}' ontbreekt — registratie en GitHub-opruiming werken dan niet" ;;
-  esac
-done
+# Uit de headers van een echte API-call, niet uit `gh auth status`: bij meerdere
+# accounts of hosts kan de eerste "Token scopes"-regel bij een inactief account
+# horen, terwijl de calls hierna met het actieve token gaan.
+if headers=$(gh api -i /user 2>&1); then
+  scopes=$(printf '%s' "$headers" | grep -i '^x-oauth-scopes:' | head -1 \
+    | sed 's/^[^:]*:[[:space:]]*//' | tr -d ' \r')
+  if [ -z "$scopes" ]; then
+    warn "token geeft geen scope-header (fine-grained token?); scopes onverifieerbaar"
+    scopes="fine-grained"
+  fi
+  for need in admin:org workflow; do
+    case ",${scopes}," in
+      *",${need},"*) ok "scope '${need}' aanwezig" ;;
+      *) bad "scope '${need}' ontbreekt — registratie en GitHub-opruiming werken dan niet" ;;
+    esac
+  done
+else
+  bad "kon /user niet lezen met het actieve token: $(printf '%s' "$headers" | head -1)"
+fi
 
 ## 2. org-runners: online EN gelabeld ---------------------------------------
 head_ "2. org-runners (online én bruikbaar)"
@@ -124,6 +136,26 @@ for n in 1 2 3 4; do
 done
 [ "$units" -eq 4 ] || warn "slechts ${units}/4 org-runner-units actief"
 
+# Een rebuild kan een vijfde map of unit achterlaten; 1..4 klopt dan nog steeds.
+# Vergelijk daarom de volledige verzamelingen in plaats van alleen 1..4 te bekijken.
+dir_nums=""
+for d in "${BASE_DIR}"/actions-runner-*; do
+  [ -d "$d" ] || continue                      # sluit de runner-tarball uit
+  n=${d##*/actions-runner-}
+  case "$n" in
+    ''|*[!0-9]*) continue ;;                  # alleen actions-runner-<getal>
+  esac
+  dir_nums="${dir_nums}${n} "
+done
+unit_nums=$(systemctl list-unit-files --no-legend "actions.runner.${ORG}.m0nklabs-runner-*.service" 2>/dev/null \
+  | awk '{print $1}' | sed -E "s/^actions\.runner\.${ORG}\.m0nklabs-runner-([0-9]+)\.service$/\1/" | sort -n | tr '\n' ' ' || true)
+extra_dirs=$(for n in $dir_nums; do case " 1 2 3 4 " in *" ${n} "*) ;; *) printf '%s ' "$n" ;; esac; done)
+extra_units=$(for n in $unit_nums; do case " 1 2 3 4 " in *" ${n} "*) ;; *) printf '%s ' "$n" ;; esac; done)
+ok "mappen: ${dir_nums:-geen}"
+ok "units:  ${unit_nums:-geen}"
+[ -z "$extra_dirs" ] || warn "extra runner-map(pen) buiten de pool van 4: actions-runner-${extra_dirs}- (achtergebleven na een rebuild?)"
+[ -z "$extra_units" ] || warn "extra runner-unit(s) buiten de pool van 4: ${extra_units} (installatie zonder map?)"
+
 ## 4. personal runners -------------------------------------------------------
 head_ "4. personal runners (manifest)"
 if [ ! -f "$MANIFEST" ]; then
@@ -133,12 +165,18 @@ else
     [ -n "$repo" ] || continue
     unit="actions.runner.${PERSONAL}-${repo}.${PERSONAL}-${repo}-runner.service"
     name="${PERSONAL}-${repo}-runner"
-    reg=$(gh api "/repos/${PERSONAL}/${repo}/actions/runners" --paginate --jq "[.runners[]? | select(.name==\"${name}\")] | length" 2>/dev/null || echo ERR)
-    case "$reg" in
-      ERR) warn "${repo}: registratie niet op te halen" ;;
-      0)   bad "${repo}: niet geregistreerd (dir: ${PERSONAL_BASE}/run-${repo})" ;;
-      *)   ok "${repo}: geregistreerd" ;;
-    esac
+    # Naam-lookup, geen aantallen: --jq met een length geeft één getal PER PAGINA
+    # ("0\n0" bij twee pagina's), en dat las als "geregistreerd".
+    if reg=$(gh api "/repos/${PERSONAL}/${repo}/actions/runners" --paginate \
+         --jq ".runners[]? | select(.name==\"${name}\") | .name" 2>/dev/null); then
+      if [ -n "$reg" ]; then
+        ok "${repo}: geregistreerd"
+      else
+        bad "${repo}: niet geregistreerd (dir: ${PERSONAL_BASE}/run-${repo})"
+      fi
+    else
+      warn "${repo}: registratie niet op te halen"
+    fi
     systemctl is-active --quiet "$unit" 2>/dev/null \
       && ok "${repo}: unit actief" \
       || bad "${repo}: unit ${unit} niet actief"
