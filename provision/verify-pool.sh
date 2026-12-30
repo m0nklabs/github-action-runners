@@ -60,6 +60,7 @@ bad()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 head_() { printf '\n%s\n' "$*"; }
 
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
+command -v jq >/dev/null 2>&1 || { echo "jq not found" >&2; exit 2; }
 
 # De user-timers zitten op de user-bus. Een non-interactieve shell heeft die env
 # vaak niet gezet; zonder dit zou het timerhoofdstuk altijd "onbekend" zijn.
@@ -90,14 +91,14 @@ if headers=$(gh api -i /user 2>&1); then
     }')
   if [ -z "$scopes" ]; then
     warn "token geeft geen scope-header (fine-grained token?); scopes onverifieerbaar"
-    scopes="fine-grained"
+  else
+    for need in admin:org workflow; do
+      case ",${scopes}," in
+        *",${need},"*) ok "scope '${need}' aanwezig" ;;
+        *) bad "scope '${need}' ontbreekt — registratie en GitHub-opruiming werken dan niet" ;;
+      esac
+    done
   fi
-  for need in admin:org workflow; do
-    case ",${scopes}," in
-      *",${need},"*) ok "scope '${need}' aanwezig" ;;
-      *) bad "scope '${need}' ontbreekt — registratie en GitHub-opruiming werken dan niet" ;;
-    esac
-  done
 else
   bad "kon /user niet lezen met het actieve token: $(printf '%s' "$headers" | head -1)"
 fi
@@ -214,10 +215,10 @@ else
     if [ -z "$line" ]; then
       bad "${t}: bestaat niet"
     else
-      # kolom 1-3 zijn NEXT/LEFT/LAST; een lege NEXT ("-") betekent niet ingepland
+      # kolom 1-3 zijn NEXT/LEFT/LAST; een lege NEXT ("-" of "n/a") betekent niet ingepland
       next=$(printf '%s' "$line" | awk '{print $1" "$2" "$3}')
       case "$next" in
-        "-"*) bad "${t}: geen volgende elapse (niet ingepland)" ;;
+        "-"*|"n/a"*) bad "${t}: geen volgende elapse (niet ingepland)" ;;
         *)    ok "${t}: volgende elapse ${next}" ;;
       esac
     fi
