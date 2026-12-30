@@ -78,8 +78,16 @@ head_ "1. gh-authenticatie"
 # accounts of hosts kan de eerste "Token scopes"-regel bij een inactief account
 # horen, terwijl de calls hierna met het actieve token gaan.
 if headers=$(gh api -i /user 2>&1); then
-  scopes=$(printf '%s' "$headers" | grep -i '^x-oauth-scopes:' | head -1 \
-    | sed 's/^[^:]*:[[:space:]]*//' | tr -d ' \r')
+  # De header is optioneel (fine-grained tokens leveren hem niet): awk eindigt
+  # met exit 0 ook zonder match, terwijl grep in deze pipefail-pipeline het
+  # script zou afbreken vóór de waarschuwing hieronder.
+  scopes=$(printf '%s\n' "$headers" | awk '
+    !seen && tolower($0) ~ /^x-oauth-scopes:/ {
+      sub(/^[^:]*:[[:space:]]*/, "")
+      gsub(/[[:space:]]/, "")
+      print
+      seen = 1
+    }')
   if [ -z "$scopes" ]; then
     warn "token geeft geen scope-header (fine-grained token?); scopes onverifieerbaar"
     scopes="fine-grained"
@@ -111,10 +119,15 @@ if [ -n "$runners" ]; then
     status=${line%%|*}
     labels=${line#*|}
     [ "$status" = "online" ] && ok "${name}: online" || bad "${name}: status=${status}"
-    case ",${labels}," in
-      *",gpu,"*) ok "${name}: heeft het gpu-label" ;;
-      *) bad "${name}: gpu-label ONTBREEKT (labels: ${labels}) — gpu-ci.yml kan hier geen werk plaatsen" ;;
-    esac
+    # GitHub matcht labels hoofdletterongevoelig; runs-on: [self-hosted, Linux, gpu]
+    # vereist ze alle drie, niet alleen het gpu-label.
+    normalized_labels=$(printf '%s' "$labels" | tr '[:upper:]' '[:lower:]')
+    for need_label in self-hosted linux gpu; do
+      case ",${normalized_labels}," in
+        *",${need_label},"*) ok "${name}: heeft het ${need_label}-label" ;;
+        *) bad "${name}: label '${need_label}' ONTBREEKT (labels: ${labels}) — gpu-ci.yml kan hier geen werk plaatsen" ;;
+      esac
+    done
   done
   extra=$(printf '%s' "$runners" | jq -r '[.runners[] | select(.name | test("^m0nklabs-runner-[1-4]$") | not) | .name] | join(",")' 2>/dev/null || true)
   [ -z "$extra" ] || warn "extra org-runners naast de pool van 4: ${extra}"
