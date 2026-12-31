@@ -117,3 +117,7 @@ Zet de oude mappen niet zomaar weg terwijl er nog een runner op draait.
 Reply in the operator's language (Dutch by default). New or changed project
 artifacts, documentation, comments and commit messages must be in English.
 Do not translate unrelated existing content.
+
+## Lessons
+
+- **verify-pool manifest guard and tests:** section 4 of `provision/verify-pool.sh` requires a readable regular manifest (`-f` and `-r`); an existing unreadable file otherwise makes the process substitution yield EOF and silently skips all personal checks. Offline regression tests live in `tests/test_verify_pool.py` (stub `gh`/`systemctl`, temp `BASE_DIR`/`PERSONAL_BASE`); run `python3 -m unittest discover -s tests -v`.
