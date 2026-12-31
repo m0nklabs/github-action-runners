@@ -15,10 +15,11 @@
 #
 # Gebruik:
 #   ./provision/verify-pool.sh            # rapport; exit 1 als er een FAIL is
-#   ./provision/verify-pool.sh --strict   # WARN telt ook als fout
+#   ./provision/verify-pool.sh --strict   # WARN telt ook als fout; DRIFT nooit
 #   ./provision/verify-pool.sh --help
 #
-# Exitcodes: 0 = alles in orde (of alleen WARN zonder --strict), 1 = minstens één FAIL.
+# Exitcodes: 0 = alles in orde (of alleen WARN/DRIFT zonder --strict), 1 = minstens één FAIL
+#            of WARN met --strict. DRIFT is puur informatief en nooit fataal.
 #
 set -euo pipefail
 
@@ -53,10 +54,12 @@ done
 
 FAILS=0
 WARNS=0
+DRIFTS=0
 
-ok()   { printf '  OK    %s\n' "$*"; }
-warn() { printf '  WARN  %s\n' "$*"; WARNS=$((WARNS + 1)); }
-bad()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+ok()    { printf '  OK    %s\n' "$*"; }
+warn()  { printf '  WARN  %s\n' "$*"; WARNS=$((WARNS + 1)); }
+drift() { printf '  DRIFT %s\n' "$*"; DRIFTS=$((DRIFTS + 1)); }
+bad()   { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 head_() { printf '\n%s\n' "$*"; }
 
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 2; }
@@ -92,7 +95,7 @@ if headers=$(gh api -i /user 2>&1); then
   if [ -z "$scopes" ]; then
     warn "token geeft geen scope-header (fine-grained token?); scopes onverifieerbaar"
   else
-    for need in admin:org workflow; do
+    for need in admin:org workflow repo; do
       case ",${scopes}," in
         *",${need},"*) ok "scope '${need}' aanwezig" ;;
         *) bad "scope '${need}' ontbreekt — registratie en GitHub-opruiming werken dan niet" ;;
@@ -233,17 +236,17 @@ for p in "${parts[@]}"; do
   [ -d "$p" ] || missing_path="${missing_path} ${p}"
 done
 if [ -n "$missing_path" ]; then
-  warn "PATH-delen uit deploy/install-services.sh die hier niet bestaan:${missing_path}"
-  warn "  -> dat is host-drift, geen poolfout: het huidige .path is dan mogelijk de juiste"
+  drift "PATH-delen uit deploy/install-services.sh die hier niet bestaan:${missing_path}"
+  drift "  -> dat is host-drift, geen poolfout: het huidige .path is dan mogelijk de juiste"
 else
   ok "alle gedocumenteerde PATH-delen bestaan"
 fi
 [ -d "$GPU_VENV" ] && ok "GPU-venv aanwezig (${GPU_VENV})" \
-  || warn "GPU-venv ontbreekt (${GPU_VENV}) — de GPU-drop-in verwijst ernaar; alleen relevant als projecten die venv verwachten"
+  || drift "GPU-venv ontbreekt (${GPU_VENV}) — de GPU-drop-in verwijst ernaar; alleen relevant als projecten die venv verwachten"
 
 ## samenvatting -------------------------------------------------------------
 head_ "samenvatting"
-printf '  FAIL: %d   WARN: %d\n' "$FAILS" "$WARNS"
+printf '  FAIL: %d   WARN: %d   DRIFT: %d\n' "$FAILS" "$WARNS" "$DRIFTS"
 
 if [ "$FAILS" -gt 0 ]; then
   echo "RESULT: FAIL — de pool is niet in de gedocumenteerde staat"

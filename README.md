@@ -418,16 +418,17 @@ de handmatige checklist uit de post-rebuild runbook nu één commando:
 
 ```bash
 ./provision/verify-pool.sh            # rapport; exit 1 bij een FAIL
-./provision/verify-pool.sh --strict   # WARN telt ook als fout
+./provision/verify-pool.sh --strict   # WARN telt ook als fout; drift nooit
 ```
 
-Het controleert: gh-scopes (`admin:org`, `workflow`), per org-runner **online én het
-`gpu`-label**, de vier units en hun mappen, de personal runners uit het manifest
+Het controleert: gh-scopes (`admin:org`, `workflow`, `repo`), per org-runner **online én
+de scheduling-labels `self-hosted`, `Linux`, `gpu`**, de vier units en hun mappen, de personal runners uit het manifest
 (geregistreerd + unit actief), de drie user-timers **met een volgende elapse**, en
 rapporteert drift tussen de gedocumenteerde `PATH`/GPU-omgeving en wat deze host
 werkelijk heeft. Het raakt niets aan; `--strict` is voor CI of een strakke handmatige
-check. Draai het uit de echte checkout, of zet `BASE_DIR` als je vanuit een worktree
-werkt (de runner-mappen zijn gitignored en staan daar niet).
+check (drift blijft informatief en telt nooit mee). Draai het uit de echte checkout, of
+zet `BASE_DIR` als je vanuit een worktree werkt (de runner-mappen zijn gitignored en
+staan daar niet).
 
 ### Personal (repo-scoped) runners — `provision/install-personal-runners.sh`
 
