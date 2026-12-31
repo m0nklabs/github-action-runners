@@ -175,8 +175,11 @@ ok "units:  ${unit_nums:-geen}"
 
 ## 4. personal runners -------------------------------------------------------
 head_ "4. personal runners (manifest)"
-if [ ! -f "$MANIFEST" ]; then
-  warn "manifest ontbreekt (${MANIFEST}); personal runners niet gecontroleerd"
+# -f only catches a missing file: an existing but unreadable manifest makes the
+# process substitution below yield EOF and skip section 4 silently, so the pool
+# could still report OK. Check readability (and regular-file) explicitly.
+if [ ! -f "$MANIFEST" ] || [ ! -r "$MANIFEST" ]; then
+  warn "manifest ontbreekt of is niet leesbaar (${MANIFEST}); personal runners niet gecontroleerd"
 else
   while IFS= read -r repo; do
     [ -n "$repo" ] || continue
