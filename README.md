@@ -1,7 +1,7 @@
 # Self-Hosted GitHub Actions Runners (centraal)
 
 Centrale pool van **self-hosted GitHub Actions runners** voor de
-`m0nklabs`-organisatie op host **`ai-kvm2`** (24 CPU, 108 GB RAM, 2× NVIDIA GPU:
+`m0nklabs`-organisatie op host **`aikvm3`** (48 CPU, 100.0 GiB RAM, 2× NVIDIA GPU:
 RTX 3060 + RTX 5060 Ti).
 
 > **Principe:** runners zijn **org-level** — ze bedienen **álle** projecten in de
@@ -55,7 +55,7 @@ RTX 3060 + RTX 5060 Ti).
 | 4 | `m0nklabs-runner-4` | `self-hosted, Linux, X64, gpu` | ✅ GPU 0+1 | `actions.runner.m0nklabs.m0nklabs-runner-4.service` |
 
 > **Alle 4 runners zijn GPU-capabel.** Het zijn 4 processen op dezelfde machine
-> (`ai-kvm2`) met dezelfde 2 GPU's (RTX 3060 + RTX 5060 Ti) en dezelfde tools —
+> (`aikvm3`) met dezelfde 2 GPU's (RTX 3060 + RTX 5060 Ti) en dezelfde tools —
 > GPU-capabel maken kost dus géén extra schijf/hardware. Elke runner heeft het
 > `gpu`-label én een systemd-drop-in met GPU-omgeving (`CUDA_VISIBLE_DEVICES=0,1`,
 > `venvs/gpu`). **Of** een job de GPU-ability inzet, bepaalt het project via zijn

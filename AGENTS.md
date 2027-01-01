@@ -6,7 +6,7 @@ mag omgaan. Lees het VOORDAT je iets wijzigt aan runners, services of de repo.
 ## Wat dit is
 
 Een **centrale, org-level pool van 4 self-hosted GitHub Actions runners** voor
-de `m0nklabs`-organisatie op host `ai-kvm2`. Deze repo is de deployable
+de `m0nklabs`-organisatie op host `aikvm3`. Deze repo is de deployable
 configuratie + versiebeheer voor die pool. Zie `README.md` voor de volledige
 architectuur.
 
@@ -95,16 +95,15 @@ architectuur.
 - Alles in één keer: `GH_TOKEN=... ./provision/install-all.sh`
 - Verwijderen: `sudo ./deploy/uninstall-all.sh` (destructief — zie regel 4)
 
-## Migratie-opruiming van de oude setup
+## Migratie-opruiming van de oude setup (historisch, ai-kvm2-tijdperk — afgerond)
 
 De verouderde runners zaten in:
 - `/home/flip/github-copilot-config/scratch/github-actions-runners/actions-runner-org{,2..6}`
 - `/home/flip/oelala/scratch/github-actions-runners/actions-runner` (repo-runner `oelala-gpu`)
 
-`oelala-gpu` (id 21, repo-scoped) en de stale org-runner (id 39) zijn de te
-verwijderen exemplaren. **Wachtvolgorde:** nieuwe pool draait (online) →
-testjob slaagt → dan pas de-registreren + services stoppen + mappen verwijderen.
-Zet de oude mappen niet zomaar weg terwijl er nog een runner op draait.
+`oelala-gpu` (id 21, repo-scoped) en de stale org-runner (id 39) zijn verwijderd;
+de org-API toont alleen nog de 4 huidige runners. Deze paden bestaan niet op
+`aikvm3`, dus er valt hier niets meer op te ruimen.
 
 ## Status-bewaking
 
@@ -121,3 +120,4 @@ Do not translate unrelated existing content.
 ## Lessons
 
 - **verify-pool manifest guard and tests:** section 4 of `provision/verify-pool.sh` requires a readable regular manifest (`-f` and `-r`); an existing unreadable file otherwise makes the process substitution yield EOF and silently skips all personal checks. Offline regression tests live in `tests/test_verify_pool.py` (stub `gh`/`systemctl`, temp `BASE_DIR`/`PERSONAL_BASE`); run `python3 -m unittest discover -s tests -v`.
+- **Host facts drift after a guest rebuild:** the 2026-12-05 rebuild left old host name/CPU/RAM claims in README, AGENTS and `bin/gpu-run.sh` until issue #21. When runner docs name the host or its hardware, verify `hostname`, `nproc`, `/proc/meminfo` and `nvidia-smi -L` on the live host (issue #21).

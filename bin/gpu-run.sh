@@ -4,7 +4,7 @@
 # hele runner-pool altijd maar 1 GPU-workflow tegelijk draait.
 #
 # Waarom: alle 4 runners (m0nklabs-runner-1..4) zijn GPU-capabel en delen
-# dezelfde 2 GPU's op host `ai-kvm2`. Zonder lock zouden meerdere GPU-jobs
+# dezelfde 2 GPU's op host `aikvm3`. Zonder lock zouden meerdere GPU-jobs
 # tegelijk op dezelfde kaarten concurreren. Deze wrapper zorgt dat job #2
 # netjes WACHT tot job #1 klaar is.
 #
