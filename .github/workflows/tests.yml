@@ -1,0 +1,37 @@
+# Repository self-test: run the stdlib-only unittest suite that protects the
+# runner pool configuration (tests/test_verify_pool.py, tests/test_semgrep_workflow.py).
+#
+# Runs on pull requests to main, pushes to main and manual dispatch on the
+# central self-hosted pool. The tests are stdlib only, so the host Python
+# (/usr/bin/python3) is enough: no setup-python and no pip installs.
+#
+# Fork policy: untrusted fork PRs require an isolated runner policy, so they
+# are skipped explicitly. A skipped job is not a completed test run. Never use
+# pull_request_target to check out untrusted code.
+name: Unit tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit tests (unittest)
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Run the unit test suite
+        run: python3 -m unittest discover -s tests -v

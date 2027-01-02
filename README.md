@@ -308,7 +308,10 @@ successful scans. Never use `pull_request_target` to run this checkout.
 Pin rollout callers to the reviewed shared commit and verify in a dedicated
 sandbox before activation. Do not create test PRs in production repositories.
 
-Local regression checks (stdlib only; helpers extracted verbatim from YAML):
+Local regression checks (stdlib only; helpers extracted verbatim from YAML).
+The same suite also runs automatically via `.github/workflows/tests.yml` on
+pull requests to `main` and pushes to `main` (manual dispatch is available too);
+fork PRs are skipped explicitly.
 
 ```bash
 python3 -m unittest discover -s tests -v
